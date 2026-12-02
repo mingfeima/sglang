@@ -8,12 +8,12 @@ path.
 
 | Platform | Kernel tree | Package / pin |
 |---|---|---|
-| **CPU (AMX)** | **In-tree** `sgl-kernel/csrc/cpu/` (+ `torch_extension_cpu.cpp`, `sgl-kernel/pyproject_cpu.toml`) | Built with SGLang CPU / Xeon image |
-| **XPU** | **Out-of-tree** [sgl-project/sgl-kernel-xpu](https://github.com/sgl-project/sgl-kernel-xpu) | `python/pyproject_xpu.toml` pins `sgl-kernel @ git+…/sgl-kernel-xpu.git` |
-| CUDA | In-tree `sgl-kernel/csrc/` (GPU) | Separate from Intel |
+| **CPU (AMX)** | **In-tree** `python/sglang/kernels/aot/csrc/cpu/` (+ `pyproject_cpu.toml`) | Built with SGLang CPU / Xeon image |
+| **XPU** | **Out-of-tree** [sgl-project/sgl-kernel-xpu](https://github.com/sgl-project/sgl-kernel-xpu) | `python/pyproject_xpu.toml` pins `sglang-kernel-xpu` wheel |
+| CUDA | In-tree `python/sglang/kernels/{aot,jit}/` | Separate from Intel |
 
 Never assume an sglang Python PR alone ships XPU kernels. Never put XPU kernels
-into `sgl-kernel/csrc/cpu/`.
+into `python/sglang/kernels/aot/csrc/cpu/`.
 
 PRs **inside** sgl-kernel-xpu use the lighter review:
 [sgl-kernel-xpu-review.md](sgl-kernel-xpu-review.md) (perf, simplify, FA/FlashInfer).
@@ -25,15 +25,15 @@ PRs **inside** sgl-kernel-xpu use the lighter review:
   **or** link a paired kernel PR / pin bump.
 - Python-only change that still calls `forward_native` / generic PyTorch →
   **no kernel win**; flag as correctness enablement only, or request kernel work.
-- `SGLANG_USE_SGL_XPU` paths without updating sgl-kernel-xpu pin when new ops
-  are required → runtime miss or fallback.
+- XPU kernel call sites referencing new ops without updating the `sglang-kernel-xpu`
+  pin in `python/pyproject_xpu.toml` → runtime miss or fallback.
 
-### CPU (`sgl-kernel/csrc/cpu/`)
-- New/changed `.cpp` ops registered in `torch_extension_cpu.cpp`
+### CPU (`python/sglang/kernels/aot/csrc/cpu/`)
+- New/changed `.cpp` ops registered in `interface.cpp` / CPU op binding
 - Weight pack / AMX tile constraints still hold (OC%16, IC%32, etc.)
 - Hot path still reaches `torch.ops.sgl_kernel.*` (or the project’s CPU op API),
   not an accidental Python loop
-- Xeon CI (`base-b-test-cpu`) or a local bench covers the op; microbench numbers
+- Xeon CI (`pr-test-xeon.yml`) or a local bench covers the op; microbench numbers
   in PR body when claiming speedup
 
 ### XPU (sgl-kernel-xpu repo)

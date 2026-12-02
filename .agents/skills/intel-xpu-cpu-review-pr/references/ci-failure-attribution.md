@@ -22,14 +22,9 @@ test, and require a new eligible run on the latest PR head. Nightly-only tests
 that did not run on the PR head are **NIGHTLY NOT RUN**, not a merge blocker
 by themselves; do not claim they passed in CI.
 
-**Optional Extra exception:** if Extra / AMD Extra is opted out solely because
-`run-ci-extra` is missing, or Xeon / XPU is opted out solely because
-`run-ci-xeon-extra` / `run-ci-xpu-extra` is missing, report the opt-out and unrun
-optional suites as informational only. For sglang PRs, automatically add the
-missing matching Intel labels as instructed in SKILL.md; verify a new eligible
-run rather than rerunning an old label-skipped event. Do not treat opt-out alone as a CI regression,
-`NOT-VERIFIED-BLOCK`, or a reason to block merging. Missing `run-ci`, other
-required PR coverage, and actual test failures still follow the normal rules.
+**Optional Extra exception:** see [SKILL.md](../SKILL.md#merge-readiness-gate-both-repos)
+for the `run-ci-extra` / `run-ci-nv-extra` / `run-ci-xeon-extra` / `run-ci-xpu-extra`
+opt-out rule (informational only; does not waive `run-ci` or actual failures).
 
 ## Priority reminder
 
@@ -76,7 +71,11 @@ gh pr view <N> --repo sgl-project/sglang --json statusCheckRollup \
   --jq '.statusCheckRollup[] | select(.conclusion=="FAILURE" or .state=="FAILURE") | {name,conclusion,detailsUrl}'
 ```
 
-### 2. Failure signature from a run
+### 2. Failure signature from a run (filter fail-fast cascades first)
+
+In `PR Test Base` and similar workflows, one root-cause failure triggers fail-fast
+cascades in sibling jobs (`check-pr-test-health`), `wait-for-*`, and `*-finish`.
+Filter those out first so you inspect the actual root-cause job:
 
 ```bash
 # List jobs in the run (from checks URL or:)
@@ -84,7 +83,11 @@ gh run list --repo sgl-project/sglang --workflow=WORKFLOW --branch <pr-head-bran
   --json databaseId,conclusion,headSha,createdAt,url
 
 gh run view <RUN_ID> --repo sgl-project/sglang --json jobs \
-  --jq '.jobs[] | {name,conclusion,databaseId}'
+  --jq '.jobs[] | select(.conclusion=="failure") | {name,conclusion,databaseId}'
+
+# Inspect failed step metadata first (catches fail-fast cascades AND dropped runners)
+gh api repos/sgl-project/sglang/actions/jobs/<JOB_ID> \
+  --jq '{name,conclusion,runner_name,failed_steps:[.steps[]|select(.conclusion=="failure" or .status=="in_progress")|{name,status,conclusion}]}'
 
 # Pull log slice (keep it tight — full XPU logs are huge)
 gh run view <RUN_ID> --repo sgl-project/sglang --job <JOB_ID> --log 2>&1 \
@@ -92,10 +95,17 @@ gh run view <RUN_ID> --repo sgl-project/sglang --job <JOB_ID> --log 2>&1 \
   | tail -n 80
 ```
 
+**Missing logs / interrupted runner (`log not found`):** if `gh run view --log`
+returns `log not found` (or the job failed while `Run test` is still `in_progress`
+with `completed_at: null`), the runner dropped or was terminated mid-test. Do not
+guess a test failure — mark the job `UNKNOWN` (or `FLAKE / INFRA` if runner drop
+is confirmed) and treat the missing required shard as `NOT-VERIFIED-BLOCK` until
+it completes on the latest head.
+
 Record:
-- workflow + job name (`stage-b-test-1-gpu-xpu`, `base-b-test-cpu`, …)
+- workflow + job name (e.g. `extra-test-1-gpu-xpu`, `build-test (extra-test-cpu-intel, …)`, `base-b-test-1-gpu-large (1)`)
 - test file / method (`test_xpu_basic.py::…`)
-- error class (`AssertionError`, `RuntimeError`, `Timeout`, runner setup)
+- error class (`AssertionError`, `RuntimeError`, `Timeout`, runner setup / interrupted)
 - one distinctive message line
 
 ### 3. Is it already red on main / other PRs?
