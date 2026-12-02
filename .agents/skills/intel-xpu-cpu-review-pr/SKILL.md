@@ -10,10 +10,10 @@ Review a PR from the perspective of the **Intel XPU** and **CPU (AMX Xeon)** pla
 ## Three pillars (in order)
 
 1. **不能挂掉其他 CI** — especially CUDA. Intel wins that regress other devices are a **BLOCK**.
-2. **XPU/CPU enabling 要和别的 device 对齐** — same extension points as CUDA/HIP (`MultiPlatformOp`, registries, allowlists); no Intel-only side paths without a documented reason. See §1b / [enabling-parity.md](references/enabling-parity.md).
+2. **XPU/CPU enabling 要和别的 device 对齐** — same extension points as CUDA/HIP (`BaseFusedOp`, registries, allowlists); no Intel-only side paths without a documented reason. See §1b / [enabling-parity.md](references/enabling-parity.md).
 3. **关注性能影响与 kernel 落点**
-   - **CPU kernels**: in-tree `sgl-kernel/csrc/cpu/`
-   - **XPU kernels**: out-of-tree [sgl-kernel-xpu](https://github.com/sgl-project/sgl-kernel-xpu) (pinned from `python/pyproject_xpu.toml`)
+   - **CPU kernels**: in-tree `python/sglang/kernels/aot/csrc/cpu/`
+   - **XPU kernels**: out-of-tree [sgl-kernel-xpu](https://github.com/sgl-project/sgl-kernel-xpu) (`sglang-kernel-xpu` wheel pinned in `python/pyproject_xpu.toml`)
    - Python-only “enable” without the matching kernel (or with silent `forward_native`) is not a real perf win — call it out. See §1c.
    - Perf opt PRs need **benchmark numbers**; code changes need **UT coverage** (update tests if current ones miss the diff).
 
@@ -39,24 +39,30 @@ Optional: `--focus xpu|cpu|both` (default `both`) for **sglang** tree PRs.
 | PR location | Playbook |
 |---|---|
 | `sgl-project/sglang` (default) | Full Intel checklist below (three pillars) |
-| `sgl-project/sgl-kernel-xpu` | **Lighter** — perf (**benchmark required** for opt PRs), simplify, FA/FlashInfer algorithm parity, **UT must cover the diff**. See [sgl-kernel-xpu-review.md](references/sgl-kernel-xpu-review.md). Skip §0–§14 unless the op ABI breaks sglang. |
+| `sgl-project/sgl-kernel-xpu` | **Lighter** — perf (**benchmark required** for opt PRs), simplify, FA/FlashInfer algorithm parity, **UT must cover the diff**. See [sgl-kernel-xpu-review.md](references/sgl-kernel-xpu-review.md). Skip §0–§7 unless the op ABI breaks sglang. |
 
 Detect automatically from the PR URL / `--repo`. If unclear, ask once.
 
-When the user asks whether a red check is caused by the PR (sglang tree), run §14
-even if the code review is otherwise light.
+When the user asks whether a red check is caused by the PR (sglang tree), run §7
+CI failure attribution even if the code review is otherwise light.
 
-### Intel CI labels (sglang only; add automatically)
+### Intel CI labels (sglang only; add automatically when Intel-relevant)
 
 Xeon and XPU PR CI are extra opt-in workflows; `run-ci` alone does not enable
 them. After classifying the affected platforms, inspect the current PR labels
-and **add any missing matching label without asking for confirmation**:
+and **add any missing matching label without asking for confirmation** when the
+PR touches Intel-specific paths, platform/backend branches, Intel deps/Docker/CI,
+or shared hot paths with concrete CPU/XPU risk:
 
 | Affected platform | Label to add |
 |---|---|
 | CPU / Xeon | `run-ci-xeon-extra` |
 | XPU | `run-ci-xpu-extra` |
-| Both, including shared changes affecting both | Both labels above |
+| Both (shared changes with concrete CPU+XPU risk) | Both labels above |
+
+For small shared-code PRs with no Intel-specific paths or concrete Xeon/XPU risk,
+do not blindly add both labels and saturate self-hosted queues — note in the
+review that Intel extra CI was not added unless requested.
 
 Run only the command(s) for the affected platform(s), only when the label is missing:
 
@@ -81,11 +87,11 @@ accuracy results do not prove those tests ran.
 - Check the current title and newest required title check (if any). A failed
   title check blocks merging but is not a code/device regression; title edits
   do not change the head SHA, so ignore older failures after a passing rerun.
-- Missing `run-ci` (or another required CI opt-in label), a failing PR/rebase/
-  maintenance gate, path-filtered or skipped target job, cancellation, or setup/
-  runner failure before tests → **`NOT VERIFIED — DO NOT MERGE`**. Name the
-  missed suite/test, why it did not run, and link the gate/job evidence. Tell
-  the reviewer explicitly **不能 merge** and set the overall verdict to
+- Missing `run-ci` (or another required CI opt-in label), a failing PR/rebase/ /
+  `run-ci-nv-extra`, or Xeon / XPU opt-out caused solely by missing
+  `run-ci-xeon-extra` / `run-ci-xpu-extra`, is **informational only, not a merge
+  blocker**. Add the matching Intel labels as instructed above when applicable.
+  Mention the missing label and the reviewer explicitly **不能 merge** and set the overall verdict to
   **BLOCKED**, even when the failure is not PR-caused.
 - Exception: Extra / AMD Extra opt-out caused solely by missing `run-ci-extra`,
   or Xeon / XPU opt-out caused solely by missing `run-ci-xeon-extra` /
@@ -103,8 +109,8 @@ accuracy results do not prove those tests ran.
   runs only in nightly, report **NIGHTLY NOT RUN** with its suite and any local
   evidence; do **not** block the PR solely because nightly did not run on the
   PR head. Do not claim the test passed in CI. A nightly test that *did* run
-  and fails due to the PR is still `PR-CAUSED` under §14. `PRE-EXISTING`
-  failures in tests that *did run* are attributed under §14, not treated as
+  and fails due to the PR is still `PR-CAUSED` under §7. `PRE-EXISTING`
+  failures in tests that *did run* are attributed under §7, not treated as
   missing CI coverage.
 
 ### CI blocker and next action (sglang)
@@ -186,15 +192,16 @@ existing implementation's location. Do not list every harmless repetition.
 Run the full checklist when the PR touches any of:
 
 - `python/sglang/srt/**` (esp. attention, quantization, MoE, speculative, distributed,
-  disaggregation, compilation, model_executor, platforms, server_args, utils/common)
-- `python/sglang/srt/layers/utils/multi_platform.py` or new `MultiPlatformOp` subclasses
-- `sgl-kernel/csrc/cpu/**`, `sgl-kernel/pyproject_cpu.toml`
+  disaggregation, compilation, model_executor, platforms, arg_groups, server_args, utils/common)
+- `python/sglang/kernels/fused_op.py`, `python/sglang/srt/layers/utils/multi_platform.py`,
+  or new `BaseFusedOp` subclasses
+- `python/sglang/kernels/aot/csrc/cpu/**`, `python/sglang/kernels/aot/pyproject_cpu.toml`
 - `python/pyproject_cpu.toml`, `python/pyproject_xpu.toml`
 - `docker/xeon.Dockerfile`, `docker/xpu.Dockerfile`
 - `.github/workflows/pr-test-xeon.yml`, `pr-test-xpu.yml`, `nightly-test-intel.yml`,
-  `release-docker-xeon.yml`, `release-docker-intel-xpu-nightly.yml`
-- `test/registered/cpu/**`, `test/registered/xpu/**`, or new `register_cpu_ci` /
-  `register_xpu_ci` markers
+  `release-docker-xeon.yml`, `release-docker-intel-xpu*.yml`
+- `test/registered/cpu/**`, `test/registered/xpu/**`, `test/registered/e2e/xpu/**`,
+  or new `register_cpu_ci` / `register_xpu_ci` markers
 - Docs under `docs/docs/hardware-platforms/{cpu_server,xpu}.mdx` or cookbook cells
   claiming CPU/XPU support
 
@@ -202,24 +209,27 @@ Also review **CUDA-centric "portable" refactors** that touch shared SRT code eve
 PR title says NVIDIA-only — Intel breakage is usually accidental.
 
 Skip a deep Intel review only when the diff is clearly isolated (e.g. pure CUDA kernel
-under `sgl-kernel/csrc/gpu/**` with no Python dispatch changes, or docs-only unrelated
-to hardware platforms). Still skim for top-level CUDA-only imports in shared modules.
+under `python/sglang/kernels/aot/csrc/gpu/**` or `python/sglang/kernels/jit/**` with no
+Python dispatch changes, or docs-only unrelated to hardware platforms). Still skim for
+top-level CUDA-only imports in shared modules.
 
 ## Workflow
 
 1. Read PR metadata, diff, existing review comments and checks in the target repo.
-  Record the latest head and classify CPU / XPU / shared-SRT / deps-CI / docs impact.
+   Record the latest head and classify CPU / XPU / shared-SRT / deps-CI / docs impact.
+   **Always derive code quotes and line numbers from the PR diff / PR head ref**, not
+   from an unrelated local checkout.
 2. Check the current title against that repo's actual title gate. For sglang,
-  `.github/workflows/pr-title.yml` on main is authoritative; do not impose its
-  syntax on sgl-kernel-xpu. Apply automatic labels only to sglang.
+   `.github/workflows/pr-title.yml` on main is authoritative; do not impose its
+   syntax on sgl-kernel-xpu. Apply automatic labels only to sglang.
 3. Perform the existing-implementation/convention check above. For sgl-kernel-xpu,
-  use its light reference instead of the sglang checklist below; the common
-  merge-readiness and output rules still apply.
+   use its light reference instead of the sglang checklist below; the common
+   merge-readiness and output rules still apply.
 4. For sglang, review other-device CI first, then enabling parity, kernel performance
-  and Intel-specific contracts below. Load only relevant reference sections.
-5. Attribute failures (§14), verify actual required coverage using the common gate,
-  and recheck the head before the final verdict. Distinguish local/manual evidence
-  from latest-head CI; do not infer execution from registration or aggregate success.
+   and Intel-specific contracts below. Load only relevant reference sections.
+5. Attribute failures (§7), verify actual required coverage using the common gate,
+   and recheck the head before the final verdict. Distinguish local/manual evidence
+   from latest-head CI; do not infer execution from registration or aggregate success.
 
 ## Checklist
 
@@ -261,16 +271,15 @@ costs, and graph capture/replay. Graph use does not prove host waits disappear.
 - **`is_cpu()` ≠ `--device cpu`**. Real CPU engine requires `SGLANG_USE_CPU_ENGINE=1`.
   Code that branches only on `device == "cpu"` without `is_cpu()` / AMX checks often
   misses packing and `forward_cpu` dispatch.
-- **`is_xpu()`** is `torch.xpu.is_available()`. There is **no in-tree `XpuSRTPlatform`**;
-  new code that only uses `current_platform` may silently miss XPU. Prefer `is_xpu()` /
-  `MultiPlatformOp.forward_xpu` / explicit `device == "xpu"` where appropriate.
+- **`is_xpu()`** is `torch.xpu.is_available()`. In-tree `XpuSRTPlatform` lives in
+  `python/sglang/srt/platforms/xpu.py`; verify whether shared code checks
+  `current_platform`, `is_xpu()`, or `BaseFusedOp.forward_xpu` consistently.
 - Do not assume FlashInfer: `is_flashinfer_available()` is CUDA-only. XPU/CPU must use
   `intel_xpu` / `intel_amx` / `triton` / `torch_native`.
 - Device affinity: XPU uses `ZE_AFFINITY_MASK` (not `CUDA_VISIBLE_DEVICES`). Flag docs
   or tests that set the wrong env on XPU.
 - New `SGLANG_*` env vars must follow [env-var-conventions](../env-var-conventions/SKILL.md).
-  Known Intel envs: `SGLANG_USE_CPU_ENGINE`, `SGLANG_CPU_OMP_THREADS_BIND`,
-  `SGLANG_USE_SGL_XPU`, `SGLANG_CPU_QUANTIZATION`.
+  See [platform-map.md](references/platform-map.md) for current Intel envs and paths.
 
 ### 3. CUDA hardcoding & import hygiene (common breakage)
 Flag in shared modules:
@@ -279,106 +288,51 @@ Flag in shared modules:
 - Missing lazy imports inside CUDA branches (attn registry factories are the pattern)
 - Prefer `torch.get_device_module(device)`, `device_context()`, or platform helpers
 
-### 4. MultiPlatformOp / kernel dispatch
-For new or changed ops deriving `MultiPlatformOp`:
-- CPU AMX path needs a real `forward_cpu` (default just calls `forward_native`)
-- XPU path needs `forward_xpu` when native is wrong/slow; default is `forward_native`
-- Dispatch order is CUDA → HIP → **CPU+AMX** → NPU → **XPU** → … → native
-  (`multi_platform.py`). CPU without AMX falls through to native — call that out if
-  the PR assumes AMX always exists.
+### 4. BaseFusedOp / kernel dispatch
+For new or changed ops deriving `BaseFusedOp` (subsumes deprecated `MultiPlatformOp`):
+- New in-repo ops should subclass `sglang.kernels.fused_op.BaseFusedOp`, not `MultiPlatformOp`.
+- CPU AMX path needs a real `forward_cpu` (or capability-gated backend); CPU without AMX
+  falls through to `forward_native` — call that out if the PR assumes AMX always exists.
+- XPU path needs `forward_xpu` (or declared kernel backend) when native is wrong/slow.
 - Weight packing: AMX requires OC%16==0 and IC%32==0 or `use_intel_amx_backend=False`.
 
-### 5. Attention backends
-| Platform | Preferred backend | Notes |
-|---|---|---|
-| CPU x86 | `intel_amx` (default via `_handle_cpu_backends`) | Arm64 defaults `torch_native` |
-| XPU | `intel_xpu` (docs require explicit flag; generic default often lands on `triton`) | Needs XMX (`xpu_has_xmx_support`, currently FP64-property proxy) |
+### 5. Attention, graphs, quant & feature support
+Verify current backend constraints, graph defaults, and feature support against the
+**PR head** rather than stale assumptions — check `python/sglang/srt/arg_groups/platform_hook.py`,
+`python/sglang/srt/arg_groups/overrides.py`, `python/sglang/srt/layers/attention/xpu_backend.py`,
+and [platform-map.md](references/platform-map.md):
+- Attention registry (`attention_registry.py`): keep `intel_amx` / `intel_xpu` names,
+  lazy factory imports, and `_intel_xpu_page_constraint` aligned.
+- Graphs / compile: preserve `CPUGraphRunner` / `XPUGraphRunner` / `XPUPiecewiseBackend`
+  mappings in `cuda_graph_setup.py`; verify XPU capture **and replay** per §1c.
+- Quant / MoE: CPU AMX schemes (W8A8, FP8, AWQ/GPTQ, MXFP4) require `is_cpu()`; XPU fused
+  paths depend on `sglang-kernel-xpu` wheel/PR alignment. Flag "all devices" claims without
+  CPU/XPU paths or tests.
+- Experimental / unsupported features: do not let a PR silently claim GA support in docs or
+  cookbook cells without matching code and tests at the PR head.
 
-Hard rules:
-- **MLA + `intel_xpu`**: decode-only. Prefill with `intel_xpu` must error / be split
-  (`--decode-attention-backend intel_xpu`, prefill `triton`). See
-  `_handle_attention_backend_compatibility` in `server_args.py`.
-- **Page size**: `intel_xpu` MHA pages 64/128 (auto→128); MLA decode 16/32/64/128.
-  Do not introduce incompatible page sizes without updating the constraint helpers.
-- Registry: `attention_registry.py` registers `intel_amx` / `intel_xpu`. New backends
-  must not steal these names or break factory lazy imports.
+### 6. Distributed / PD, packaging & docs
+- Distributed / PD: CPU uses `gloo` + `SGLANG_CPU_OMP_THREADS_BIND` for NUMA/TP; XPU uses
+  `torch.xpu` + `XpuCommunicator`, and NIXL XPU device-pointer math must stay **uint64**.
+- Packaging / Docker: XPU must keep PyTorch from `https://download.pytorch.org/whl/xpu`,
+  avoid pulling CUDA torch/triton (e.g. `xgrammar` conflict), and keep `sglang-kernel-xpu`
+  pin in `python/pyproject_xpu.toml` coordinated; CPU must keep `SGLANG_USE_CPU_ENGINE=1`
+  and `LD_PRELOAD` (libiomp5/tcmalloc) in `docker/xeon.Dockerfile`.
+- Docs & cookbook: operator truth is `docs/docs/hardware-platforms/{cpu_server,xpu}.mdx`;
+  prefer `sglang serve`, verify `--device cpu|xpu` and backend/env flags match code.
 
-### 6. Graphs / compile
-- Flag names still say `cuda-graph-*` but apply to XPU/CPU runners — OK, but docs/tests
-  must use the XPU-allowed values.
-- **XPU defaults**: decode graph **off**; prefill `tc_piecewise` **off** unless user
-  locks `--cuda-graph-backend-prefill` / `--cuda-graph-config`.
-  Allowed decode backends: `full` / `disabled` only (`_handle_xpu_backends`).
-- CPU uses `CPUGraphRunner`; XPU uses `XPUGraphRunner` /
-  `XPUPiecewiseBackend` — changes to `cuda_graph_setup.py` / compilation backend
-  selection must keep these mappings.
-- Spec utils disable `@torch.compile` on XPU — do not re-enable without hardware proof.
-- For changed XPU hot paths, verify capture **and replay**, including work outside
-  the captured region. Host scalar reads and data-dependent output shapes can
-  prevent capture or retain synchronization; graph replay does not remove
-  gather/scatter bandwidth. See the synchronization checklist in §1c.
-
-### 7. Quantization / MoE
-- CPU AMX: W8A8, FP8, AWQ/GPTQ AMX schemes, MXFP4 registration when `is_cpu()`.
-- XPU quant/unquant fused paths often require `SGLANG_USE_SGL_XPU` + **sgl-kernel-xpu**.
-  A Python-only PR does not ship XPU kernels.
-- Flag FP8/INT4/MoE "supported on all devices" claims without CPU/XPU branches or tests.
-- GPT-OSS on XPU: **bf16 only** (dtype `NotImplementedError` paths exist — preserve them).
-
-### 8. Features that are unsupported or experimental (docs must match code)
-Do **not** let a PR silently enable or document these as GA on Intel without owner sign-off:
-
-| Feature | CPU | XPU |
-|---|---|---|
-| Speculative decoding | Supported (EAGLE CPU tests exist) | **Not yet** (docs + backend TODOs) |
-| PD disaggregation | Not a documented path | Experimental NIXL; needs `UCX_POSIX_USE_PROC_LINK=n` |
-| Memory saver / TBO / breakable CG | Limited / N/A | **Not supported** |
-| Overlap schedule | Docs recommend `--disable-overlap-schedule` | Same |
-| HiCache | Not a first-class Intel story | Can disable `tc_piecewise`; do not claim support |
-
-`XPUAttentionBackend` class docstring TODOs (PD, spec, graph, MLA prefill) are still
-live constraints until explicitly closed in code **and** docs.
-
-### 9. Distributed / PD
-- CPU dist backend: `gloo`. XPU: `torch.xpu` device + `XpuCommunicator`.
-- NIXL on XPU: device pointers may set bit 63 — pointer math must be **uint64**
-  (see `test/registered/disaggregation/test_disaggregation_xpu.py`).
-- NUMA: CPU TP binding via `SGLANG_CPU_OMP_THREADS_BIND`; flag TP changes that ignore it.
-
-### 10. Packaging / Docker / deps
-- XPU install must keep PyTorch from `https://download.pytorch.org/whl/xpu`.
-  Flag anything that pulls CUDA torch/triton onto XPU images.
-- `xgrammar` on XPU: install `--no-deps` (+ `apache-tvm-ffi`) — CUDA triton conflict.
-  See `pyproject_xpu.toml` comments and `xpu.mdx`.
-- CPU: `pyproject_cpu.toml` + `xeon.Dockerfile` (`SGLANG_USE_CPU_ENGINE=1`,
-  `LD_PRELOAD` libiomp5/tcmalloc). Do not drop these.
-- Version pins in `pyproject_{cpu,xpu}.toml` and Dockerfiles need coordinated bumps.
-
-### 11. Tests & CI registration
-Use [write-sglang-test](../write-sglang-test/SKILL.md) when needed. For each new
-or changed registration, derive valid suite names from `test/run_suite.py` and
-the workflows **at the PR head**, not examples in this skill. Verify path filters,
-suite dispatch and top-level imports in the target CI image. Prefer nearby
-registered fixtures/models; do not register CI tests under `python/sglang/`.
-Apply the common coverage gate above; a registered but undispatched test is not
-coverage, and a single invalid registration can break other backends' discovery.
-
-### 12. Docs & cookbook parity
-- Operator truth: `docs/docs/hardware-platforms/cpu_server.mdx` and `xpu.mdx`.
-- Launch examples: `--device cpu|xpu`, correct attn backend, `--disable-overlap-schedule`
-  where required, page-size notes for `intel_xpu`.
-- Prefer `sglang serve` in new docs; flag regressions to deprecated launchers in
-  Intel pages if surrounding pages already migrated.
-- Cookbook CPU/XPU cells must not invent unsupported quant/graph/spec flags.
-
-### 13. Prior review feedback
-- `gh api repos/sgl-project/sglang/pulls/<N>/comments` — unresolved Intel-related
-  requests still open?
-
-### 14. CI failure attribution (red check ≠ PR bug)
-Read [ci-failure-attribution.md](references/ci-failure-attribution.md) for the
-signature -> baseline -> code-overlap -> rerun procedure. Assign each failure
-exactly one label: `PR-CAUSED`, `PRE-EXISTING`, `FLAKE / INFRA`, or `UNKNOWN`.
+### 7. Tests, prior reviews & CI attribution
+- **Tests & CI registration**: use [write-sglang-test](../write-sglang-test/SKILL.md). Derive
+  valid suite names from `test/run_suite.py` and the workflows **at the PR head**. Verify
+  path filters, suite dispand top-level imports; never register CI tests under
+  `python/sglang/`. Apply the merge-readiness gate above.
+- **Prior review feedback**: inspect `gh api repos/sgl-project/sglang/pulls/<N>/comments`
+  for unresolved Intel-related requests.
+- **CI failure attribution (§14)**: read [ci-failure-attribution.md](references/ci-failure-attribution.md)
+  for signature → baseline → code-overlap → rerun. Label each failure `PR-CAUSED`,
+  `PRE-EXISTING`, `FLAKE / INFRA`, or `UNKNOWN`. Prioritize non-Intel regressions, filter
+  fail-fast cascades (`check-pr-test-health` / `wait-for-*` / `*-finish`), and inspect job
+  step metadata when logs are missing. Failure attribution and coverage are separate
 Prioritize non-Intel regressions; never dismiss a PR-caused failure as Intel noise.
 Link evidence before claiming a pre-existing failure. Failure attribution and
 coverage are separate: an infra failure can still leave required coverage missing.

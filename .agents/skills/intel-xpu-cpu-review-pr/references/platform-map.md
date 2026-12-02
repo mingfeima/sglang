@@ -9,26 +9,26 @@ update when paths or support status change.
 |---|---|---|
 | Device string | `cpu` | `xpu` |
 | Engine gate | `SGLANG_USE_CPU_ENGINE=1` → `is_cpu()` | `torch.xpu.is_available()` → `is_xpu()` |
-| In-tree platform | `CpuSRTPlatform` | **None** (helpers + hardware_backend) |
-| Kernels | In-tree `sgl-kernel/csrc/cpu/` (`sglang-kernel-cpu`) | Out-of-tree [sgl-kernel-xpu](https://github.com/sgl-project/sgl-kernel-xpu) |
+| In-tree platform | `CpuSRTPlatform` (`platforms/cpu.py`) | `XpuSRTPlatform` (`platforms/xpu.py`) |
+| Kernels | In-tree `python/sglang/kernels/aot/csrc/cpu/` (`sglang-kernel-cpu`) | Out-of-tree [sgl-kernel-xpu](https://github.com/sgl-project/sgl-kernel-xpu) (`sglang-kernel-xpu` wheel) |
 
 Perf review: [performance-kernels.md](performance-kernels.md). Python-only
 enables without the matching kernel are not treated as perf wins.
 
 | Attn backend | `intel_amx` (x86 default) | `intel_xpu` (explicit; else often `triton`) |
 | Dist backend | `gloo` | `torch.distributed` + `XpuCommunicator` |
-| CI runners | `xeon-gnr` + generic CPU | `intel-bmg` / `intel-bmg-nightly` |
+| CI runners | `xeon-gnr` / `xeon-spr` + generic CPU | `intel-bmg` / `intel-bmg-nightly` |
 
 ## Key paths
 
 ### Detection & args
 | Path | Role |
 |---|---|
-| `python/sglang/srt/utils/common.py` | `is_cpu`, `is_xpu`, `get_device`, AMX/XMX probes, `use_intel_xpu_backend` |
-| `python/sglang/srt/platforms/cpu.py` | `CpuSRTPlatform` |
-| `python/sglang/srt/platforms/__init__.py` | Platform discovery (`SGLANG_USE_CPU_ENGINE`) |
-| `python/sglang/srt/server_args.py` | `_handle_cpu_backends`, `_handle_xpu_backends`, MLA/`intel_xpu` checks |
-| `python/sglang/srt/arg_groups/overrides.py` | Model overrides (page size, GPT-OSS, Llama4, Gemma4) |
+| `python/sglang/srt/utils/common.py` | `is_cpu`, `is_xpu`, `get_device`, AMX/XMX probes |
+| `python/sglang/srt/platforms/{cpu,xpu}.py` | `CpuSRTPlatform`, `XpuSRTPlatform` |
+| `python/sglang/srt/platforms/__init__.py` | Platform discovery (`SGLANG_USE_CPU_ENGINE`, XPU fallback) |
+| `python/sglang/srt/arg_groups/platform_hook.py` | `_handle_cpu_backends`, `_handle_xpu_backends` |
+| `python/sglang/srt/arg_groups/overrides.py` | Model overrides & `_intel_xpu_page_constraint` |
 | `python/sglang/srt/environ.py` | `SGLANG_CPU_QUANTIZATION`, `SGLANG_PLATFORM`, … |
 | `python/sglang/srt/utils/numa_utils.py` | `SGLANG_CPU_OMP_THREADS_BIND` |
 
@@ -37,9 +37,9 @@ enables without the matching kernel are not treated as perf wins.
 |---|---|
 | `python/sglang/srt/layers/attention/attention_registry.py` | Registers `intel_amx`, `intel_xpu` |
 | `python/sglang/srt/layers/attention/intel_amx_backend.py` | CPU AMX attention |
-| `python/sglang/srt/layers/attention/xpu_backend.py` | `XPUAttentionBackend` (+ TODOs) |
+| `python/sglang/srt/layers/attention/xpu_backend.py` | `XPUAttentionBackend` |
 | `python/sglang/srt/layers/amx_utils.py` | AMX weight pack / quant enums |
-| `python/sglang/srt/layers/utils/multi_platform.py` | `forward_cpu` / `forward_xpu` dispatch |
+| `python/sglang/kernels/fused_op.py` | `BaseFusedOp` (`forward_cpu` / `forward_xpu`; subsumes deprecated `MultiPlatformOp`) |
 
 ### Graphs / compile
 | Path | Role |
@@ -56,7 +56,7 @@ enables without the matching kernel are not treated as perf wins.
 | `python/sglang/srt/layers/quantization/{gptq,awq}/schemes/*_cpu.py` | GPTQ/AWQ AMX schemes |
 | `python/sglang/srt/hardware_backend/cpu/quantization/` | GPTQ/AWQ kernel wrappers |
 | `python/sglang/srt/speculative/{eagle_utils,draft_utils,spec_utils}.py` | CPU/XPU speculative branches |
-| `sgl-kernel/csrc/cpu/` | In-tree AMX kernels |
+| `python/sglang/kernels/aot/csrc/cpu/` | In-tree AMX kernels (+ `pyproject_cpu.toml`) |
 
 ### Distributed / PD
 | Path | Role |
@@ -69,31 +69,31 @@ enables without the matching kernel are not treated as perf wins.
 | Path | Role |
 |---|---|
 | `python/pyproject_cpu.toml` | CPU package deps |
-| `python/pyproject_xpu.toml` | XPU package deps (`sgl-kernel` from sgl-kernel-xpu) |
+| `python/pyproject_xpu.toml` | XPU package deps (`sglang-kernel-xpu` wheel) |
 | `docker/xeon.Dockerfile` | Xeon image |
 | `docker/xpu.Dockerfile` | XPU image (oneAPI / SYCL UMD) |
-| `docs_new/docs/hardware-platforms/cpu_server.mdx` | CPU operator guide |
-| `docs_new/docs/hardware-platforms/xpu.mdx` | XPU operator guide |
+| `docs/docs/hardware-platforms/cpu_server.mdx` | CPU operator guide |
+| `docs/docs/hardware-platforms/xpu.mdx` | XPU operator guide |
 | `test/registered/cpu/` | AMX / CPU e2e + kernels |
-| `test/registered/xpu/` | XPU stage-a/b + nightly models |
+| `test/registered/xpu/`, `test/registered/e2e/xpu/` | XPU per-commit + nightly tests |
 | `python/sglang/test/xpu/` | XPU test helpers |
 
-### CI workflows
-| Workflow | Suite focus |
+### CI workflows (verify exact job/suite names at PR head)
+| Workflow | Focus |
 |---|---|
-| `.github/workflows/pr-test.yml` | `base-a-test-cpu` (generic CPU) |
-| `.github/workflows/pr-test-xeon.yml` | `base-b-test-cpu` on `xeon-gnr` |
-| `.github/workflows/pr-test-xpu.yml` | `stage-a/b-test-1-gpu-xpu` on `intel-bmg` |
-| `.github/workflows/nightly-test-intel.yml` | `nightly-xpu-{2,4}-gpu` |
+| `.github/workflows/pr-test.yml` | Generic CPU unit tests (`base-a-test-cpu`) + CUDA |
+| `.github/workflows/pr-test-xeon.yml` | Xeon AMX / TP suites (opt-in via `run-ci-xeon-extra`) |
+| `.github/workflows/pr-test-xpu.yml` | XPU 1-GPU + multimodal suites (opt-in via `run-ci-xpu-extra`) |
+| `.github/workflows/nightly-test-intel.yml` | Nightly multi-GPU XPU / Intel suites |
 | `.github/workflows/release-docker-xeon.yml` | Publish `*-xeon` tags |
-| `.github/workflows/release-docker-intel-xpu-nightly.yml` | Publish `intel/sglang-dev` |
+| `.github/workflows/release-docker-intel-xpu*.yml` | Publish `intel/sglang-dev` / XPU images |
 | `.github/workflows/xpu-ci-job-monitor.yml` | Pass-rate / fleet monitor for XPU jobs |
 | `scripts/ci/utils/xpu_job_monitor.py` | Query XPU job history / summaries |
 
 **Stability note:** Xeon/XPU PR workflows commonly fail on unrelated PRs. Always
 attribute reds per [ci-failure-attribution.md](ci-failure-attribution.md) before
-blocking. Baseline = recent `--branch main` runs of the same workflow (these
-workflows use `push` to main, not CUDA's `schedule` event) plus other recent PRs.
+blocking. Baseline = recent `--branch main` runs of the same workflow plus other
+recent PRs.
 
 ## Env / CLI cheat sheet
 
@@ -101,43 +101,30 @@ workflows use `push` to main, not CUDA's `schedule` event) plus other recent PRs
 |---|---|---|
 | `SGLANG_USE_CPU_ENGINE=1` | CPU | Required for `is_cpu()` and CPU platform |
 | `SGLANG_CPU_OMP_THREADS_BIND` | CPU | Per-TP-rank core masks (`0-39\|43-82\|…`) |
-| `SGLANG_USE_SGL_XPU` | XPU | Opt into sgl-kernel-xpu compute paths |
 | `SGLANG_CPU_QUANTIZATION` | CPU | Quant-related (see `environ.py`) |
 | `ZE_AFFINITY_MASK` | XPU | Device visibility (like `CUDA_VISIBLE_DEVICES`) |
 | `UCX_POSIX_USE_PROC_LINK=n` | XPU PD | Required for NIXL |
 | `--device cpu\|xpu` | both | ServerArgs device |
 | `--attention-backend intel_amx\|intel_xpu` | both | Preferred attn |
-| `--disable-overlap-schedule` | both | Documented recommendation |
+| `--disable-overlap-schedule` | both | Documented recommendation where needed |
 | `--cuda-graph-backend-decode full` | XPU | Opt-in decode graph |
 | `--cuda-graph-backend-prefill tc_piecewise` | XPU | Opt-in prefill graph |
 
-## Support matrix (review against claims)
+## Live capability checks (prefer PR head over static tables)
 
-| Feature | CPU (AMX) | XPU |
-|---|---|---|
-| Attention | `intel_amx` / `torch_native` | `intel_xpu` / `triton` fallback |
-| MLA | CPU MLA fused RoPE path exists | `intel_xpu` **decode-only**; prefill → triton |
-| FlashInfer | No | No |
-| Decode graph | `CPUGraphRunner` | Opt-in `full` |
-| Prefill graph | Limited | Opt-in `tc_piecewise` |
-| FP8 / W8A8 / AWQ / GPTQ | AMX schemes | Partial; often needs sgl-kernel-xpu / open PRs |
-| Speculative decoding | Yes (CI under `test/registered/cpu/`) | **Not yet** |
-| PD disagg | Not documented | Experimental NIXL |
-| Memory saver / TBO / breakable CG | Limited | **Not supported** |
-| Overlap schedule | Disable recommended | Disable recommended |
-| Multimodal | Some AMX paths | OCR / Gemma4 e2e on XPU CI |
-
-## Hot grep patterns
+XPU/CPU feature support (MLA prefill, speculative decoding, memory saver, HiCache,
+graph modes, quant schemes) evolves quickly. Verify support at the **PR head** using:
 
 ```bash
-# Platform gates
-rg -n 'is_cpu\(|is_xpu\(|cpu_has_amx_support|xpu_has_xmx_support|use_intel_amx_backend|use_intel_xpu_backend' -g '*.py'
+# Platform gates & backend hooks
+rg -n 'is_cpu\(|is_xpu\(|cpu_has_amx_support|xpu_has_xmx_support|use_intel_amx_backend' python/sglang/srt -g '*.py'
+rg -n '_handle_cpu_backends|_handle_xpu_backends|_intel_xpu_page' python/sglang/srt -g '*.py'
+
+# XPU attention capabilities (MLA, spec, DCP, graph)
+rg -n 'flash_mla|target_verify|draft_extend|NotImplementedError|TODO' python/sglang/srt/layers/attention/xpu_backend.py
 
 # CUDA assumptions in shared code
 rg -n 'torch\.cuda\.|\.cuda\(|flashinfer|cudaStream' python/sglang/srt -g '*.py'
-
-# Backend / page constraints
-rg -n 'intel_amx|intel_xpu|_handle_cpu_backends|_handle_xpu_backends|_intel_xpu_page' python/sglang/srt -g '*.py'
 
 # CI registration
 rg -n 'register_cpu_ci|register_xpu_ci' test/registered
@@ -149,6 +136,6 @@ rg -n 'register_cpu_ci|register_xpu_ci' test/registered
 is_cpu()     == (SGLANG_USE_CPU_ENGINE=1) AND host is x86/arm64 with torch.cpu
 is_xpu()     == hasattr(torch,"xpu") AND torch.xpu.is_available()
 get_device()  checks is_cpu() BEFORE cuda/xpu — CPU engine wins when env set
-MultiPlatformOp CPU branch requires is_cpu() AND cpu_has_amx_support()
+BaseFusedOp   CPU branch requires is_cpu() AND cpu_has_amx_support()
 xpu_has_xmx_support() currently proxies via device property has_fp64
 ```
