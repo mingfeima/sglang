@@ -282,19 +282,19 @@ void causal_conv1d_fwd_kernel_impl(
   }
 }
 
-#define LAUNCH_TINYGEMM_VARLEN_KERNEL(K, NB_SIZE)                   \
-  tinygemm_kernel<scalar_t, K, NB_SIZE, has_bias, has_silu>::apply( \
-      input + batch_offset * dim + mb_start * dim + nb_start,       \
-      weight + nb_start * width,                                    \
-      out + batch_offset * dim + mb_start * dim + nb_start,         \
-      has_bias ? bias + nb_start : nullptr,                         \
-      nullptr,                                                      \
-      false,                                                        \
-      mb_size,                                                      \
-      dim,                                                          \
+#define LAUNCH_TINYGEMM_VARLEN_KERNEL(K, NB_SIZE)                                                            \
+  tinygemm_kernel<scalar_t, K, NB_SIZE, has_bias, has_silu>::apply(                                          \
+      input + batch_offset * dim + mb_start * dim + nb_start,                                                \
+      weight + nb_start * width,                                                                             \
+      out + batch_offset * dim + mb_start * dim + nb_start,                                                  \
+      has_bias ? bias + nb_start : nullptr,                                                                  \
+      (has_conv_states && conv_state_index >= 0) ? conv_states + conv_state_index * (K - 1) * dim + nb_start \
+                                                 : nullptr,                                                  \
+      has_initial_states_value,                                                                              \
+      mb_size,                                                                                               \
+      dim,                                                                                                   \
       mb_start == 0);
 
-// TODO: add `has_initial_state` support for varlen kernel
 template <typename scalar_t>
 void causal_conv1d_fwd_varlen_kernel_impl(
     scalar_t* __restrict__ out,
@@ -335,6 +335,10 @@ void causal_conv1d_fwd_varlen_kernel_impl(
         int64_t nb_start = nb * BLOCK_N;
         int64_t nb_size = std::min(dim - nb_start, BLOCK_N);
 
+        int32_t conv_state_index = has_conv_indices ? conv_indices[bs] : bs;
+        const bool has_initial_states_value =
+            (has_conv_states && conv_state_index >= 0 && has_initial_state != nullptr) ? has_initial_state[bs] : false;
+
         switch (width << 4 | nb_size >> 4) {
           case 0x42:
             LAUNCH_TINYGEMM_VARLEN_KERNEL(4, 32);
@@ -357,15 +361,19 @@ void causal_conv1d_fwd_varlen_kernel_impl(
     at::parallel_for(0, batch, 0, [&](int64_t begin, int64_t end) {
       for (int64_t bs = begin; bs < end; ++bs) {
         int32_t conv_state_index = has_conv_indices ? conv_indices[bs] : bs;
+        if (conv_state_index < 0) {
+          continue;
+        }
         int32_t seqlen = query_start_loc[bs + 1] - query_start_loc[bs];
         int32_t batch_offset = query_start_loc[bs];
+        const bool has_init = has_initial_state != nullptr ? has_initial_state[bs] : false;
         update_conv_state(
             conv_states + conv_state_index * (width - 1) * dim,
             input + batch_offset * dim,
             width,
             dim,
             seqlen,
-            /* has_initial_state */ false);
+            has_init);
       }
     });
   }
