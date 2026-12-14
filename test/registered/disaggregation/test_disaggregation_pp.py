@@ -17,7 +17,7 @@ from sglang.test.test_utils import (
     try_cached_model,
 )
 
-register_cuda_ci(est_time=440, stage="extra-b", runner_config="8-gpu-h200")
+register_cuda_ci(est_time=336, stage="extra-b", runner_config="8-gpu-h200")
 
 
 class TestDisaggregationPrefillPPDynamicChunkAccuracy(PDDisaggregationServerBase):
