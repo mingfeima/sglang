@@ -1,0 +1,290 @@
+---
+name: xeon-kernel-optimization
+description: "Guide for writing and optimizing Intel Xeon (AVX-512 / AMX) CPU kernels in python/sglang/kernels/aot/csrc/cpu/. Covers parallelism mapping, ATen vec and AVX-512 vectorization, compile-time unrolling and dispatch macros, cpu::Workspace scratchpad rules, entry checks, commenting and stride naming conventions, CPU_CAPABILITY_AVX512 and dtype policy, and AMX/cache/fusion optimization techniques. Run with /xeon-kernel-optimization."
+---
+
+# Xeon CPU Kernel Optimization Guide
+
+Conventions, reusable primitives, and performance patterns for Intel Xeon (Sapphire Rapids+ AVX-512 / AMX) kernels in `python/sglang/kernels/aot/csrc/cpu/`.
+
+## 1. Key Headers & Infrastructure
+
+Always reuse the existing CPU kernel utilities before writing new helpers:
+
+| File | Provides |
+|---|---|
+| `common.h` | `CHECK_*` macros, `AT_DISPATCH_BOOL*`, `CPU_DISPATCH_*`, `parallel_for`, `parallel_2d`, `loop_2d`, `get_cache_blocks`, `data_index_init` / `data_index_step`, `Unroll<N>`, `ALWAYS_INLINE`, `div_up`, `get_thread_num`, `conditional_data_ptr`, `PackedWeightCache` |
+| `vec.h` | `CPU_CAPABILITY_AVX512` definition, `load_float_vec2`, `store_float_vec2`, `convert_from_float_ext`, `store_from_float_ext`, `vec_reduce_sum`, `CVT_BF16_TO_FP32`, `CVT_FP8_TO_BF16*`, `CVT_MXFP4_TO_BF16`, `transpose_16x16_32bit`, `transpose_2x32_16bit`, `_mm512_exp_u20_ps`, `_mm512_fexp_u20_ps`, `fast_silu`, `fast_sigmoid`, `fast_gelu`, `fast_sigmoid_glu` |
+| `vec_pack.h` | VNNI-2 / VNNI-4 / FP8 / INT4 / MXFP4 packing and unpack helpers |
+| `gemm.h` | `TILE_M`/`TILE_N`/`TILE_K`, `block_size_m()` (32), `block_size_n()` (32), `can_use_brgemm<T>(M)`, `CPUQuantMethod`, `CPUActMethod`, `kActQuantParallelThreshold` (65536), `kMxfp4W4A8ActGroupSize` / `kInt4W4A8KBlock` (512) |
+| `workspace.h` | `cpu::Workspace` (64B-aligned, 2 MB hugepage-backed, NUMA-safe thread-local scratchpad) and `cpu::reset_workspace()` |
+| `torch_extension_cpu.cpp` | PyBind / `TORCH_LIBRARY_IMPL` registration for all `*_cpu` entry points |
+
+---
+
+## 2. Parallelism & Workload Mapping
+
+Choose the parallel pattern that matches your loop structure and batch regime:
+
+### 2.1 Collapsed 1D work — `at::parallel_for` + `data_index_init/step`
+- Default for elementwise, norm, activation, RoPE, attention, and linear-attention loops.
+- Always pass grain size `0` (`at::parallel_for(0, total, 0, [&](int64_t begin, int64_t end) { ... })`) when work per item is non-trivial, so OpenMP splits across all threads.
+- Collapse multi-dimensional iteration spaces (`[B, H, T]` or `[MB, NB]`) with `data_index_init` and `data_index_step` from `common.h` to avoid integer division/modulo inside the hot loop:
+
+```cpp
+at::parallel_for(0, B * H * T, 0, [&](int64_t begin, int64_t end) {
+  int64_t b{0}, h{0}, t{0};
+  data_index_init(begin, b, B, h, H, t, T);
+  for (int64_t i = begin; i < end; ++i) {
+    // compute for (b, h, t)
+    data_index_step(b, B, h, H, t, T);
+  }
+});
+```
+
+### 2.2 2D tiled GEMM / MoE — `parallel_2d` + `loop_2d<T>`
+- Use `parallel_2d(MB, NB, m_scale, n_scale, [&](int mb0, int mb1, int nb0, int nb1) { ... })` from `common.h`.
+  - Uses the **full** OpenMP team (never resizes the team via `num_threads()`).
+  - Models per-M / per-N overhead (`m_scale`, `n_scale`, e.g., runtime B-panel unpacking) and automatically falls back to a flat 1D split (at most 3 contiguous rectangles per thread) when 2D rounding inflates max per-thread tiles by >10% and `n_scale <= m_scale`.
+- Inside `parallel_2d`, iterate `[mb0, mb1) x [nb0, nb1)` with `loop_2d<T>(mb0, mb1, nb0, nb1, chunk_size, [&](int64_t mb, int64_t nb, int64_t nb_offset) { ... })` so `NB` is blocked into L2-resident chunks (`get_cache_blocks<T>`, targeting 50% of 2 MB L2, capped at `MAX_CACHE_BLOCK_SIZE = 32`).
+
+### 2.3 Small-batch / decode regimes
+- **Skip OpenMP on tiny tensors**: below ~65K elements (e.g., `num_tokens * D <= 65536`, `kActQuantParallelThreshold`), run a direct single-threaded loop to avoid OpenMP fork/barrier overhead.
+- **Split inner dimensions when outer dims under-saturate cores**:
+  - When `num_tokens` is small and `K`/`D` is large (e.g., `mhc_pre_cpu` decode with `S <= 16`, `D = 16K–24K`), use **Split-K / Split-H** across threads, then reduce partials per token.
+  - When `[num_seqs * Hv]` is smaller than `num_threads` (e.g., `chunk_kda_cpu` / GDN inter-chunk), split along `Dv` (`BV ∈ {32, 64, 128}`) to expose `num_seqs * Hv * NV` parallel tasks.
+- **Decouple regime thresholds from `num_threads`**: use fixed constants (e.g., `kSplitKMaxTokens = 16`, `kAmxMinTokens = 128`) for deterministic numerics and predictable performance across core counts.
+
+### 2.4 Thread ID gotcha
+- `at::get_thread_num()` is lazy-initialized and **only** valid inside `at::parallel_for()`.
+- Inside `parallel_2d`, `parallel_for` (from `common.h`), or raw `#pragma omp parallel`, always use `get_thread_num()` (which calls `omp_get_thread_num()`).
+
+---
+
+## 3. Vectorization (`vec.h` & AVX-512 Intrinsics)
+
+Follow a two-tier vectorization model:
+
+### 3.1 Tier 1: ATen `at::vec` + `vec.h` helpers (elementwise, norm, activation, RoPE, reductions)
+- Process **two FP32 vectors at a time** (`kVecSize = at::vec::Vectorized<scalar_t>::size()` = 32 BF16/FP16 = 64B cache line) using `load_float_vec2` and `store_float_vec2` / `convert_from_float_ext`, followed by a scalar tail loop:
+
+```cpp
+using bVec = at::vec::Vectorized<scalar_t>;
+using fVec = at::vec::Vectorized<float>;
+constexpr int64_t kVecSize = bVec::size();
+
+int64_t d = 0;
+#pragma GCC unroll 4
+for (; d <= dim - kVecSize; d += kVecSize) {
+  auto [x0, x1] = load_float_vec2(in_ptr + d);
+  x0 = fast_silu(x0);
+  x1 = fast_silu(x1);
+  store_float_vec2(out_ptr + d, x0, x1);
+}
+for (; d < dim; ++d) {
+  float x = static_cast<float>(in_ptr[d]);
+  out_ptr[d] = static_cast<scalar_t>(x / (1.f + std::exp(-x)));
+}
+```
+
+- **Why `convert_from_float_ext` / `store_float_vec2`**: PyTorch's generic `at::vec::convert_from_float` lacks AVX512-BF16 intrinsics; `vec.h` specializes `convert_from_float_ext<at::BFloat16>` to native `_mm512_cvtne2ps_pbh` and `store_from_float_ext<at::BFloat16>` to `_mm512_cvtneps_pbh`.
+- Use `vec_reduce_sum` for horizontal reduction; keep 2+ independent accumulators (`vsum0`, `vsum1`) to hide FMA latency.
+- Mark hot pointers `__restrict__` so GCC hoists loads and avoids alias checks.
+
+### 3.2 Tier 2: Raw AVX-512 intrinsics (microkernels, VNNI packing, dequantization)
+- Use `__m512`, `__m512bh`, `__m512i`, and `__mmask16`/`__mmask32` directly for:
+  - Register-tiled `tinygemm_kernel` (`ROWS x COLS` accumulators held in ZMM registers, `BLOCK_N = 32` -> `COLS = 2`).
+  - In-register VNNI transposes (`transpose_16x16_32bit`, `transpose_2x32_16bit`).
+  - Low-bit weight dequantization (`CVT_FP8_TO_BF16*`, `CVT_MXFP4_TO_BF16`, `VPMULHRSW` fixed-point scale folding).
+- **Avoid `vdivps` on hot paths**: use `_mm512_rcp14_ps` (via `_mm512_rcp14_sigmoid_ps`, `_mm512_rcp14_silu_ps`, `fast_sigmoid`, `fast_silu`) and fast exp (`_mm512_exp_u20_ps`, `_mm512_fexp_u20_ps`).
+
+---
+
+## 4. Compile-Time Unrolling & Dispatch Macros (`common.h`)
+
+### 4.1 `Unroll<N>` vs `#pragma GCC unroll`
+- Use **`Unroll<N>{}([&](auto i) { ... })`** (defined in `common.h` with `ALWAYS_INLINE` and `std::integral_constant<int, i>`) whenever the loop index **must** be a compile-time constant:
+  - Indexing register arrays (`__m512 vc[ROWS * COLS]`, `__m512bh vb[COLS]`) — a runtime index forces the compiler to spill the array to the stack.
+  - Microkernel `ROWS x COLS` load/compute/store stages.
+  - Fixed-size VNNI transposes (`Unroll<KB * NB>`), `4x4` Sinkhorn/mix loops (`Unroll<4>`), and `BC=16` sub-chunk loops.
+  - Compile-time triangular masking (`if constexpr (col <= row)`).
+
+```cpp
+__m512 vc[ROWS * COLS];
+Unroll<ROWS * COLS>{}([&](auto i) { vc[i] = _mm512_setzero_ps(); });
+// ...
+Unroll<ROWS * COLS>{}([&](auto i) {
+  constexpr int row = i / COLS;
+  constexpr int col = i % COLS;
+  vc[i] = _mm512_dpbf16_ps(vc[i], va[row], vb[col]);
+});
+```
+
+- Use **`#pragma GCC unroll 4`** (or `8`) for sequential loops with runtime trip counts (vectorized elementwise loops, scalar tails, K-loops).
+
+### 4.2 Dispatch outside hot loops
+Use `common.h` dispatch macros **at the entry or outer level** so inner kernels specialize via `if constexpr` with zero branch overhead:
+- `AT_DISPATCH_BOOL(cond, name, ...)` / `AT_DISPATCH_BOOL2(c1, n1, c2, n2, ...)`
+- `CPU_DISPATCH_ISA(...)` (selects `CpuIsa::AVX10_2` vs `CpuIsa::AMX` outside hot loops)
+- `CPU_DISPATCH_PACKED_TYPES(dtype, ...)` (`bf16`, `fp16`, `int8`, `fp8_e4m3fn`, `uint8`)
+- `AT_DISPATCH_REDUCED_FLOATING_TYPES_AND(scalar_t, type, name, ...)`
+- `CPU_DISPATCH_FLOATING_TYPES_EXT(type1, type2, ...)` / `CPU_DISPATCH_REDUCED_FLOATING_TYPES_EXT(type1, type2, ...)`
+
+---
+
+## 5. Workspace & Temporary Buffer Rules (`workspace.h`)
+
+### 5.1 Stack vs. `cpu::Workspace`
+- **OpenMP thread stack (`alignas(64)`)**: use for small, compile-time-sized per-thread tiles (`<= 16–32 KB/thread`, e.g., `alignas(64) float Ctmp[BLOCK_M * BLOCK_N]` = 4 KB). Gives L1D residency and zero pointer indirection.
+- **`cpu::Workspace`**: use for all runtime-sized or large scratch (`B_tmp`, `dqB_tmp`, `A_tmp`, `ic1`/`ic2`, quantized `Aq`/`As`/`Azp`, alignment buffers).
+  - **Never** allocate large scratch per call with `at::empty(...)`: allocations >32 MB trigger glibc `mmap`/`munmap` and page-fault churn on every decode step.
+
+### 5.2 Reservation order: M-invariant first, M-dependent second
+Always reserve buffers in a single `cpu::Workspace` in this exact order:
+1. **M-invariant** per-thread buffers first (`B_tmp`, `dqB_tmp`, `A_tmp`).
+2. **M-dependent** buffers second (`align`, `ic1`, `ic2`, `Aq`, `As`, `Azp`).
+3. Call `ws.allocate()` **once**, then extract typed pointers with `ws.ptr<T>(off)`.
+
+```cpp
+cpu::Workspace ws;
+// 1. M-invariant per-thread scratch first (fixed VA across dynamic M -> NUMA + TLB locality)
+const size_t off_B = ws.reserve_bytes(num_threads * btmp_bytes_per_thread);
+const size_t off_A = ws.reserve<uint8_t>(num_threads * BLOCK_M * K);
+// 2. M-dependent scratch second
+const size_t off_ic1 = ws.reserve<at::BFloat16>(M * topk * N);
+const size_t off_Aq = ws.reserve<uint8_t>(M * K);
+const size_t off_As = ws.reserve<float>(M);
+ws.allocate();
+
+void* B_tmp = ws.ptr<void>(off_B);
+uint8_t* Aq = ws.ptr<uint8_t>(off_Aq);
+```
+
+### 5.3 First-touch & working-set sizing
+- **Do not `memset` on the main thread**: let OpenMP worker threads first-touch their own slices to preserve NUMA locality.
+- **Wave-tiling / full fusion**: when an algorithm needs multi-stage intermediates (e.g., GDN/KDA prefill), tile across waves so the temp working set stays L3-resident (`<= 16–24 MB`, below glibc's 32 MB `mmap` threshold), or fully fuse into per-thread stack buffers (`0 MB` global temp) when outer parallelism already saturates threads.
+
+---
+
+## 6. Kernel Entry Checks (`common.h`)
+
+Validate inputs systematically at every `*_cpu` entry point before allocating outputs or entering parallel regions:
+
+1. **Device & contiguity**:
+   - `CHECK_INPUT(x)` (`CHECK_CPU` + `CHECK_CONTIGUOUS`), or
+   - `CHECK_LAST_DIM_CONTIGUOUS_INPUT(x)` when outer dims may be strided (e.g., views/slices in norm, RoPE, linear attention).
+2. **Rank**: `CHECK_DIM(d, x)` or `CHECK_INPUT_ND<2, 3>(x)`.
+3. **Shape + dtype + contiguity in one call**:
+   - `CHECK_INPUT_SHAPE_DTYPE<false>(weight, {expected_dim}, expected_dtype)` (use `<true>` for last-dim-contiguous-only).
+4. **Invariants & alignment**: `CHECK_EQ`, `CHECK_GT`, `CHECK_GE`, and `TORCH_CHECK(head_size % 32 == 0, ...)` for SIMD/VNNI multiples.
+5. **Optional tensors**: validate only when `.has_value()`, then extract raw pointer via `conditional_data_ptr<T>(opt)`.
+6. **Empty-input early return**: if `num_tokens == 0` / `M == 0`, return the properly shaped empty output tensor immediately before launching OpenMP or touching `cpu::Workspace`.
+
+---
+
+## 7. `CPU_CAPABILITY_AVX512` & Dtype Policy
+
+- `CPU_CAPABILITY_AVX512` is defined in `vec.h` when `__AVX512F__ && __AVX512BF16__ && __AMX_BF16__` are enabled.
+- **Non-AVX512 platforms are not a priority**: for AMX/AVX-512 kernels, guard the implementation with `#if defined(CPU_CAPABILITY_AVX512)` and provide concise `#else` stubs that fail fast rather than maintaining slow, complex scalar fallbacks:
+
+```cpp
+#if defined(CPU_CAPABILITY_AVX512)
+// ... full AVX-512 / AMX implementation ...
+#else
+at::Tensor my_op_cpu(const at::Tensor&, ...) {
+  TORCH_CHECK(false, "my_op_cpu: requires CPU_CAPABILITY_AVX512!");
+}
+#endif
+```
+
+- **FP16 is optional**: BF16 is the primary Xeon serving dtype (with FP32 for states, scales, and select weights). Omit `at::Half` when a kernel has no real FP16 user on Xeon (e.g., `MHC_DISPATCH_BF16_AND_FLOAT` in `mhc.cpp`, BF16-only `chunk_kda_cpu` in `mamba/fla.cpp`) to keep code simple and avoid unnecessary template instantiations.
+
+---
+
+## 8. Commenting & Naming Conventions
+
+### 8.1 Top-of-file `[NB]` / `[NOTE]` block
+Place a concise architecture summary right below `#include`s documenting:
+- Specializations, dispatch regimes and thresholds, and why each path exists.
+- Memory layouts (especially VNNI-2 / VNNI-4 packing transformations).
+- Key fusion and buffer-reuse decisions.
+
+```cpp
+// [NB]: CPU mHC (Manifold-Constrained Hyper-Connections) Kernels
+//
+//  * Specialized for N = hc_mult = 4 (M_out = 24 <= BLOCK_N = 32, NB = 1).
+//  * Dispatch across 3 regimes by num_tokens:
+//    - Path A (num_tokens >= 128, BF16): BF16x2 compensated AMX-BF16 BRGEMM.
+//    - Path B (16 < num_tokens < 128, or FP32): AVX-512 4x4 register-tiled GEMM.
+//    - Path C (num_tokens <= 16, decode): Split-K across threads.
+```
+
+### 8.2 Entry function tensor shapes & PyTorch semantics
+Above every public `*_cpu` entry point, document each tensor's shape (and dtype/contiguity when relevant) plus a 1-line PyTorch formula if non-obvious:
+
+```cpp
+// Gemma4RMSNorm: with_scale ? norm(x) * (weight + scale_shift) : norm(x)
+// input : {batch_size, hidden_size} or {batch_size, seq_len, hidden_size}
+// weight: {hidden_size}
+at::Tensor gemma4_rmsnorm_cpu(at::Tensor& input, at::Tensor& weight, double eps, double scale_shift, bool with_scale)
+```
+
+### 8.3 Variable & stride naming
+- **Strides**: `<tensor_prefix>_stride<DimLetter>` — e.g., `q_strideB`, `q_strideS`, `q_strideH`, `q_strideD`, `k_strideS`, `i_strideB`, `i_strideT`, `g_strideT`, `g_strideH`, `v_strideT`, `v_strideH`, `q_out_strideB`.
+- **2D leading dimensions**: `lda`, `ldb`, `ldc`, `ld_src`, `ld_dst`.
+- **Tile sizes & counts**: `BLOCK_M`, `BLOCK_N`, `BLOCK_K` (tile sizes); `MB`, `NB`, `KB` (block counts); `mb`, `nb`, `kb` (block indices); `mb_start`, `mb_size`, `nb_start`, `nb_size`.
+- **Multi-arg microkernel / BRGEMM calls**: annotate arguments inline (`/* M */ m_size, /* N */ n_size, /* K */ K, /* lda */ lda, ...`).
+
+---
+
+## 9. Core Xeon Optimization Techniques
+
+Distilled from SGLang's Xeon CPU kernels and recent PRs (`#57155`, `#60044`, `#60096`):
+
+### 9.1 AMX BRGEMM vs. AVX-512 TinyGEMM vs. Split-K
+- Standard AMX tile block: `BLOCK_M = 32` (`2 * TILE_M`), `BLOCK_N = 32` (`2 * TILE_N`), `TILE_K = 32` (BF16) or `64` (INT8).
+- Dispatch to `at::native::cpublas::brgemm(...)` when `M` exceeds the break-even threshold (`can_use_brgemm<T>(M)`, e.g., `M > 4`, or `M > 8` for INT4 W4A8 MoE).
+- **Always call `at::native::cpublas::brgemm_release()`** at the end of every parallel region that uses BRGEMM (releases AMX tiles so subsequent AVX-512/context-switch code does not pay tile-save penalties).
+- For small `M` (`M <= 4..8`), register-tiled AVX-512 `tinygemm_kernel` (`ROWS x COLS` ZMM accumulators) avoids AMX tile-config overhead and beats BRGEMM.
+- For small `M` with very large `K`, Split-K across threads prevents core starvation.
+
+### 9.2 BF16x2 compensated AMX-BF16 BRGEMM (`#60044`)
+When an FP32 weight must run on AMX-BF16 with FP32-like accuracy:
+- Split weight into `hi = bf16(w)` and `lo = bf16(w - float(hi))`, both packed in VNNI-2 `[2, NB, K/2, BLOCK_N, 2]`.
+- Accumulate `C(FP32) = A @ hi + A @ lo` with two AMX-BF16 BRGEMMs into the same FP32 tile.
+
+### 9.3 Lazy weight prepacking with `PackedWeightCache` (`common.h`, `#60044`)
+When small weights arrive in standard row-major layout and need VNNI prepacking without model-side plumbing:
+- Use `PackedWeightCache::get_or_pack(weight, pack_fn)`.
+- Uses `std::shared_mutex` (shared lock on cache hit), `c10::weak_intrusive_ptr<c10::StorageImpl>` (prevents ABA false hits after free+realloc), and PyTorch's `version_counter` (auto-invalidates on in-place weight updates).
+
+### 9.4 Fusion & eliminating intermediate materialization
+- **Fuse activation into GEMM epilogue** (`#57155`): apply `silu_and_mul` / `swiglu` directly on the `Ctmp` tile in MoE Stage-1 so `ic0` (`[M * topk, 2 * N]`) is never allocated or streamed to memory.
+- **Fuse VNNI packing with elementwise/decay ops** (`#60096`): e.g., `pack_vnni2` simultaneously packs FP32 -> BF16 VNNI-2 and updates `src *= exp(g_last)`; `apply_beta_pack_vnni2_kernel` fuses beta scaling + VNNI-2 pack.
+- **Fuse adjacent BRGEMMs sharing an operand** (`#60096`): lay out `[w; qg]` contiguously so `[w; qg] @ S` executes as a single AMX BRGEMM; similarly `[q; k] @ k^T` as one BRGEMM.
+- **Fuse across residual boundaries while L2-hot** (`#60044`): compute `cur_residual[tb:tb+m_blk]` in `mhc_fused_post_pre_cpu` and feed it immediately into the next BRGEMM while still in L2.
+- **Update FP32 state in-place with AMX-BF16**: `C(FP32) += A(BF16) @ B(BF16)` via `brgemm(..., /* add_C */ true, ...)`.
+
+### 9.5 Quantized GEMM / MoE (`#57155`)
+- **Target AMX-INT8 (2x peak throughput over AMX-BF16)**: use `K_BLOCK = 512` (multiple of AMX-INT8 `TILE_K = 64` and weight group size `32`) grouped asymmetric `uint8` activation quantization with block-level `sum_q` compensation (`MXFP4_W4A8_INT8`, `INT4_W4A8`).
+- **Fold fine-grained group scales (`g <= 64`)**: fold per-group INT4 scales into `K_BLOCK = 512` via `int16` fixed-point multipliers (`VPMULHRSW`) to avoid per-group BRGEMM epilogues and cut compensation bandwidth 16x.
+- **Preserve strict batch invariance (`max_diff == 0`)**: compute quantization scales/zero-points strictly per-row/per-block, never across rows.
+
+### 9.6 Cache & instruction-level hygiene
+- **Software prefetching**: in weight-unpack and `tinygemm` K-loops, prefetch `PREFETCH_SIZE_K = 64` steps ahead with `_mm_prefetch(ptr + (k + PREFETCH_SIZE_K) * stride, _MM_HINT_T0)`.
+- **L2 cache blocking**: use `loop_2d<T>` so B-panel reuse stays within 50% of L2.
+- **Compile-time triangular masking**: mask out upper-triangular work statically (`decay_mask`, `solve_tril`) to eliminate wasted FMAs.
+
+---
+
+## 10. Pre-PR Checklist
+
+Before submitting a Xeon CPU kernel change:
+- [ ] Top-of-file `[NB]` block + tensor shape / PyTorch semantics comments above every `*_cpu` entry point.
+- [ ] Stride variables follow `<prefix>_stride<Dim>` naming; tile sizes/counts use `BLOCK_M`/`BLOCK_N`/`MB`/`NB`.
+- [ ] Entry checks cover device, contiguity, rank, shape, dtype, alignment, optional tensors, and `num_tokens == 0` early return.
+- [ ] `cpu::Workspace` used for runtime/large scratch (M-invariant reserved first, M-dependent second, no main-thread `memset`); small fixed tiles (`<= 16–32 KB`) use `alignas(64)` stack buffers.
+- [ ] Every parallel region calling `cpublas::brgemm` calls `cpublas::brgemm_release()` before exiting.
+- [ ] `#if defined(CPU_CAPABILITY_AVX512)` has a clean `#else` `TORCH_CHECK(false, ...)` stub.
+- [ ] Registered in `torch_extension_cpu.cpp`, `CMakeLists.txt` (if new `.cpp`), and Python wrapper (`python/sglang/kernels/aot/python/sgl_kernel/`).
+- [ ] Unit tests in `test/registered/cpu/` cover all dispatch regimes (tiny/small/medium/large `M`, non-aligned tails, empty input, strided inputs if supported) plus benchmark numbers for perf PRs.
