@@ -39,7 +39,7 @@ Optional: `--focus xpu|cpu|both` (default `both`) for **sglang** tree PRs.
 | PR location | Playbook |
 |---|---|
 | `sgl-project/sglang` (default) | Full Intel checklist below (three pillars) |
-| `sgl-project/sgl-kernel-xpu` | **Lighter** — perf (**benchmark required** for opt PRs), simplify, FA/FlashInfer algorithm parity, **UT must cover the diff**. See [sgl-kernel-xpu-review.md](references/sgl-kernel-xpu-review.md). Skip §0–§7 unless the op ABI breaks sglang. |
+| `sgl-project/sgl-kernel-xpu` | **Kernel-focused** — perf/sync (**benchmark + build-size cost** for opt PRs), `OP-1..7`/`TLA-1`/`SO-n` & scanners, boundaries/silent-skip, numerics/downcasts, Protect IP, simplify, FA/FlashInfer parity, **UT/tolerance/graph coverage**, finding tags & multi-round status. See [sgl-kernel-xpu-review.md](references/sgl-kernel-xpu-review.md). Skip §0–§7 unless the op ABI breaks sglang. |
 
 Detect automatically from the PR URL / `--repo`. If unclear, ask once.
 
