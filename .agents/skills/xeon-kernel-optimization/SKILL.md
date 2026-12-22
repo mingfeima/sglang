@@ -49,7 +49,8 @@ at::parallel_for(0, B * H * T, 0, [&](int64_t begin, int64_t end) {
 - Inside `parallel_2d`, iterate `[mb0, mb1) x [nb0, nb1)` with `loop_2d<T>(mb0, mb1, nb0, nb1, chunk_size, [&](int64_t mb, int64_t nb, int64_t nb_offset) { ... })` so `NB` is blocked into L2-resident chunks (`get_cache_blocks<T>`, targeting 50% of 2 MB L2, capped at `MAX_CACHE_BLOCK_SIZE = 32`).
 
 ### 2.3 Small-batch / decode regimes
-- **Skip OpenMP on tiny tensors**: below ~65K elements (e.g., `num_tokens * D <= 65536`, `kActQuantParallelThreshold`), run a direct single-threaded loop to avoid OpenMP fork/barrier overhead.
+- **Skip OpenMP on tiny tensors via `parallel_for(n, f, threshold)` (`common.h`)**: pass `threshold = div_up(kWorkThreshold, work_per_iter)` (e.g., `kActQuantParallelThreshold = 65536`, `kTopkParallelThreshold = 4096`) so `parallel_for` executes single-threaded when `n < threshold` (or `n <= 1`) and uses the **full** OpenMP team without throttling when `n >= threshold`.
+  - **Pitfall with `at::parallel_for(0, n, grain_size, f)`**: passing `grain_size > 0` to `at::parallel_for` skips OpenMP when `n <= grain_size`, but when `n > grain_size` PyTorch's `ParallelOpenMP.h` still forks all `omp_get_num_threads()` threads and clamps active workers to `min(nth, divup(n, grain_size))`, leaving idle threads at the barrier and regressing medium batches. Prefer `common.h`'s `parallel_for(n, f, threshold)`.
 - **Split inner dimensions when outer dims under-saturate cores**:
   - When `num_tokens` is small and `K`/`D` is large (e.g., `mhc_pre_cpu` decode with `S <= 16`, `D = 16K–24K`), use **Split-K / Split-H** across threads, then reduce partials per token.
   - When `[num_seqs * Hv]` is smaller than `num_threads` (e.g., `chunk_kda_cpu` / GDN inter-chunk), split along `Dv` (`BV ∈ {32, 64, 128}`) to expose `num_seqs * Hv * NV` parallel tasks.
@@ -204,7 +205,7 @@ at::Tensor my_op_cpu(const at::Tensor&, ...) {
 ## 8. Commenting & Naming Conventions
 
 ### 8.1 Top-of-file `[NB]` / `[NOTE]` block
-Place a concise architecture summary right below `#include`s documenting:
+Place a concise architecture summary **below `#include` headers and above `namespace {`** (never above `#include`) documenting:
 - Specializations, dispatch regimes and thresholds, and why each path exists.
 - Memory layouts (especially VNNI-2 / VNNI-4 packing transformations).
 - Key fusion and buffer-reuse decisions.
