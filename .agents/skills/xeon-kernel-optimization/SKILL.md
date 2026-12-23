@@ -130,6 +130,7 @@ Use `common.h` dispatch macros **at the entry or outer level** so inner kernels 
 - `CPU_DISPATCH_PACKED_TYPES(dtype, ...)` (`bf16`, `fp16`, `int8`, `fp8_e4m3fn`, `uint8`)
 - `AT_DISPATCH_REDUCED_FLOATING_TYPES_AND(scalar_t, type, name, ...)`
 - `CPU_DISPATCH_FLOATING_TYPES_EXT(type1, type2, ...)` / `CPU_DISPATCH_REDUCED_FLOATING_TYPES_EXT(type1, type2, ...)`
+- **Prefer `LAUNCH_*_KERNEL(...)` macros and direct nesting over generic lambdas**: avoid `auto launch = [&]<int BLOCK_M, int BLOCK_N>()` or extra `auto dispatch_foo = [&]<typename scalar_t>()` wrappers. Define a scoped `LAUNCH_*_KERNEL(...)` macro (with `#undef` right after the dispatch branches, as in `extend.cpp` / `flash_attn.cpp`) and inline `AT_DISPATCH_BOOL*` directly inside `AT_DISPATCH_REDUCED_FLOATING_TYPES` / `AT_DISPATCH_*`.
 
 ---
 
