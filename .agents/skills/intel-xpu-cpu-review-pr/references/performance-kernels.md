@@ -36,6 +36,52 @@ PRs **inside** sgl-kernel-xpu use the lighter review:
 - Xeon CI (`pr-test-xeon.yml`) or a local bench covers the op; microbench numbers
   in PR body when claiming speedup
 
+#### DMR / Xeon Gen 7 (AVX10.2 / AMX-FP8) feature integration
+- **Single-binary multi-gen dispatch & build gates:** A DMR-compiled binary must
+  cover both DMR and GNR (GNR strips DMR features at compile time), dispatching
+  at runtime via a cached platform flag (single `if-else`). Under portable
+  `-march=x86-64-v4` builds, functions using new intrinsics (e.g. AMX-FP8) need
+  function-level `__attribute__((target("amx-fp8")))` so `#if defined(...)`
+  guards are not silently disabled. Keep code gate macros, `CMakeLists.txt`
+  definitions, and PR descriptions aligned so feature checks do not always
+  evaluate to `false`.
+- **Reuse `CPU_DISPATCH_ISA`:** AVX10.2 and AMX-FP8 appear on the same Xeon
+  generation (Gen 7 / DMR). Do not add a separate dispatch layer per ISA—extend
+  `CPU_DISPATCH_ISA` with a single Gen 7 probe and cached runtime check covering
+  both `avx10.2` and `amx-fp8` CPUID bits (keeping non-AMX CPUs safe), using
+  unified enum naming (e.g. `enum class CpuIsa { AMX, AMX_FP8 };`). Always hoist
+  `CPU_DISPATCH_ISA` outside `at::parallel_for` / per-row hot loops.
+- **Unified op interface & file layout:** Keep a single public op entry point
+  (e.g. `fp8_scaled_mm_cpu`) and dispatch internally by ISA (renaming the prior
+  implementation to an internal helper such as `fp8_w8a16_scaled_mm_cpu`). Avoid
+  parallel public ops, generation branches in Python layers, thin Python dispatch
+  wrappers (call `torch.ops.sgl_kernel.*` directly), duplicate op aliases, and
+  redundant fake-op registration flags in `cpu_graph_runner.py`. Keep CPU GEMM
+  files organized one file per dtype (e.g. merge small W8A8 helpers into
+  `gemm_fp8.cpp` instead of adding a separate translation unit).
+- **Reuse existing helpers & keep semantics consistent:** Route FP8 conversions
+  through `CVT_FP32_TO_FP8` / `CVT_FP8_TO_BF16` instead of raw intrinsics or
+  `at::_to_copy` fallbacks, and match existing scale semantics (e.g.
+  `scale == 0.f ? 0.f : 1.f / scale`, no unmotivated `eps` floor). Reuse
+  `AT_DISPATCH_BOOL`, `AT_DISPATCH_REDUCED_FLOATING_TYPES_AND`, and
+  `load_float_vec`; do not place `at::vec::Vectorized` helpers in `common.h`
+  (which does not include `vec.h` and can silently fall back by include order).
+  Keep local macros in the owning `.cpp`, drop dead code / duplicate macro
+  definitions, extend existing CPU-capable Python helpers instead of cloning
+  `*_cpu` copies, and avoid temporary workarounds (e.g. bucket mapping) when a
+  root-cause perf fix exists.
+- **Correctness, bounds & fallback parity:** Use `TORCH_CHECK(...)` instead of
+  `assert(...)` for shape/dtype validation in release builds. Guard SIMD loops
+  against out-of-bounds reads/writes (e.g. `i + 32 <= len`, not `i < len`).
+  Index inputs via strides and explicitly check last-dim contiguity. Keep
+  behavior identical (e.g. `bias` addition) across the AVX512 main loop, scalar
+  tail, and non-AVX512 `#else` fallback.
+- **Validation & concise tests:** When replacing or accelerating a prior-gen
+  path (e.g. W8A8 vs. W8A16), require accuracy and speed comparisons with
+  hardware, dtype, representative shapes, and methodology. Consolidate
+  overlapping unit tests into concise parametrized cases covering key axes
+  (dynamic/static, small-M/large-M, bias, strided inputs, `torch.compile`).
+
 ### XPU (sgl-kernel-xpu repo)
 - Linked kernel PR / commit SHA; `pyproject_xpu.toml` pin updated in the same
   or clearly ordered PR

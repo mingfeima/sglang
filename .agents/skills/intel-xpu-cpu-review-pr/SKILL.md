@@ -267,6 +267,15 @@ For **every XPU PR**, including kernel-xpu, use the reference's synchronization
 checklist: scalar reads, D2H, dynamic indexing, queue/event waits, setup vs per-step
 costs, and graph capture/replay. Graph use does not prove host waits disappear.
 
+For **DMR / Xeon Gen 7 (AVX10.2 / AMX-FP8) CPU feature PRs**, apply the
+reference's DMR integration checklist: single-binary multi-gen dispatch with
+`__attribute__((target("amx-fp8")))` and aligned CMake/code macros; reuse
+`CPU_DISPATCH_ISA` outside hot loops; keep a single public op entry and
+one-file-per-dtype layout; reuse existing conversion/dispatch/vec helpers and
+scale semantics; enforce `TORCH_CHECK`, SIMD/stride bounds, and tail/`#else`
+fallback parity; require prior-gen comparison evidence and concise parametrized
+UTs.
+
 ### 2. Device / platform contracts (BLOCK if broken)
 - **`is_cpu()` ≠ `--device cpu`**. Real CPU engine requires `SGLANG_USE_CPU_ENGINE=1`.
   Code that branches only on `device == "cpu"` without `is_cpu()` / AMX checks often
