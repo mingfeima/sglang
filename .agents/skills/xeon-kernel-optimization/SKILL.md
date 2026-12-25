@@ -54,9 +54,15 @@ at::parallel_for(0, B * H * T, 0, [&](int64_t begin, int64_t end) {
 - **Split inner dimensions when outer dims under-saturate cores**:
   - When `num_tokens` is small and `K`/`D` is large (e.g., `mhc_pre_cpu` decode with `S <= 16`, `D = 16K–24K`), use **Split-K / Split-H** across threads, then reduce partials per token.
   - When `[num_seqs * Hv]` is smaller than `num_threads` (e.g., `chunk_kda_cpu` / GDN inter-chunk), split along `Dv` (`BV ∈ {32, 64, 128}`) to expose `num_seqs * Hv * NV` parallel tasks.
+  - **Split-KV must pair with prepacking** (`flash_attn.cpp`, `#61366`): for under-saturated short-Q / long-KV attention, prepack shared K/V once in parallel (Phase 1) before splitting KV across threads; naive Split-KV without prepacking causes each split worker to repack K/V and can regress (`0.80x`).
 - **Decouple regime thresholds from `num_threads`**: use fixed constants (e.g., `kSplitKMaxTokens = 16`, `kAmxMinTokens = 128`) for deterministic numerics and predictable performance across core counts.
 
-### 2.4 Thread ID gotcha
+### 2.4 Static load balancing for non-uniform workloads (preserving L2 locality)
+Avoid OpenMP `schedule(dynamic)` when consecutive tasks share L2-resident data (e.g., KV heads in GQA/attention):
+- **Causal zigzag pairing** (`flash_attn.cpp`, `#61366`): map block index `mb` to `mb_idx = (mb & 1) ? (MB - 1 - (mb >> 1)) : (mb >> 1)` so shortest and longest causal Q blocks sit on adjacent indices, balancing static chunks without runtime scheduling overhead.
+- **FLOP-weighted prefix-sum partitioning (`parallel_for_cost`)**: for varlen batches where sequence lengths vary widely (e.g., `512`–`4096`), build a single-head prefix cost array (`m_len * max(n_keys, 16)`) and map equal FLOP targets to contiguous task ranges via `std::lower_bound`. Extract this into a standalone helper (`parallel_for_cost`) so the inner kernel stays clean while preserving per-core L2 KV reuse (`1.27x–1.33x` on varlen ViT).
+
+### 2.5 Thread ID gotcha
 - `at::get_thread_num()` is lazy-initialized and **only** valid inside `at::parallel_for()`.
 - Inside `parallel_2d`, `parallel_for` (from `common.h`), or raw `#pragma omp parallel`, always use `get_thread_num()` (which calls `omp_get_thread_num()`).
 
@@ -98,6 +104,7 @@ for (; d < dim; ++d) {
   - In-register VNNI transposes (`transpose_16x16_32bit`, `transpose_2x32_16bit`).
   - Low-bit weight dequantization (`CVT_FP8_TO_BF16*`, `CVT_MXFP4_TO_BF16`, `VPMULHRSW` fixed-point scale folding).
 - **Avoid `vdivps` on hot paths**: use `_mm512_rcp14_ps` (via `_mm512_rcp14_sigmoid_ps`, `_mm512_rcp14_silu_ps`, `fast_sigmoid`, `fast_silu`) and fast exp (`_mm512_exp_u20_ps`, `_mm512_fexp_u20_ps`).
+- **Fast `exp2` via `vscalefps` + underflow-assist pitfall** (`flash_attn.h`, `#61366`): in softmax (`x <= 0`), hoist `log2(e)` into `sm_scale * kLog2e` and evaluate $2^x$ with `_mm512_roundscale_ps` + degree-3 minimax Horner + `_mm512_maskz_scalef_ps` (4-way unrolled). Always clamp `x >= -126.f` and zero lanes `< -126.f` with `maskz` so `vscalefps` stays strictly normal — clamping at `-150.f` feeds subnormal/underflow exponents into `vscalefps` and triggers microcode assists (`5%–10%` slowdown on sparse/masked rows).
 
 ---
 
@@ -240,11 +247,12 @@ at::Tensor gemma4_rmsnorm_cpu(at::Tensor& input, at::Tensor& weight, double eps,
 ---
 
 ## 9. Core Xeon Optimization Techniques
-
-Distilled from SGLang's Xeon CPU kernels and recent PRs (`#57155`, `#60044`, `#60096`):
+, `#61366`):
 
 ### 9.1 AMX BRGEMM vs. AVX-512 TinyGEMM vs. Split-K
 - Standard AMX tile block: `BLOCK_M = 32` (`2 * TILE_M`), `BLOCK_N = 32` (`2 * TILE_N`), `TILE_K = 32` (BF16) or `64` (INT8).
+- Dispatch to `at::native::cpublas::brgemm(...)` when `M` exceeds the break-even threshold (`can_use_brgemm<T>(M)`, e.g., `M > 4`, or `M > 8` for INT4 W4A8 MoE).
+- **Align BRGEMM `N`, `K`, and head dims (`D`/`Dv`) to multiples of 16** (`flash_attn.cpp`, `#61366`): non-16-aligned dimensions or tail blocks (e.g., `D = 72` or SigLIP2 tail `n_size = 217`) hit oneDNN AMX BRGEMM slow paths (`2x–3x` cliff). Zero-pad tails to 16 in packed/scratch buffers while keeping softmax/epilogue limited to true valid lengths
 - Dispatch to `at::native::cpublas::brgemm(...)` when `M` exceeds the break-even threshold (`can_use_brgemm<T>(M)`, e.g., `M > 4`, or `M > 8` for INT4 W4A8 MoE).
 - **Always call `at::native::cpublas::brgemm_release()`** at the end of every parallel region that uses BRGEMM (releases AMX tiles so subsequent AVX-512/context-switch code does not pay tile-save penalties).
 - For small `M` (`M <= 4..8`), register-tiled AVX-512 `tinygemm_kernel` (`ROWS x COLS` ZMM accumulators) avoids AMX tile-config overhead and beats BRGEMM.
@@ -253,10 +261,9 @@ Distilled from SGLang's Xeon CPU kernels and recent PRs (`#57155`, `#60044`, `#6
 ### 9.2 BF16x2 compensated AMX-BF16 BRGEMM (`#60044`)
 When an FP32 weight must run on AMX-BF16 with FP32-like accuracy:
 - Split weight into `hi = bf16(w)` and `lo = bf16(w - float(hi))`, both packed in VNNI-2 `[2, NB, K/2, BLOCK_N, 2]`.
-- Accumulate `C(FP32) = A @ hi + A @ lo` with two AMX-BF16 BRGEMMs into the same FP32 tile.
-
-### 9.3 Lazy weight prepacking with `PackedWeightCache` (`common.h`, `#60044`)
-When small weights arrive in standard row-major layout and need VNNI prepacking without model-side plumbing:
+- AccumuWeight & KV prepacking (`PackedWeightCache` & cost-model global prepack)
+- **Lazy weight prepacking (`common.h`, `#60044`)**: when small weights arrive in standard row-major layout and need VNNI prepacking without model-side plumbing, use `PackedWeightCache::get_or_pack(weight, pack_fn)` (`std::shared_mutex`, `c10::weak_intrusive_ptr<c10::StorageImpl>` against ABA false hits, and `version_counter` auto-invalidation).
+- **Cost-model global VNNI-2 prepack + GQA KV-head grouping (`flash_attn.cpp`, `#61366`)**: when activations (like K/V) are reused across multiple Q blocks and GQA query groups, gate a single-pass parallel prepack on `effective_reuse >= 2.0` and a memory cap (e.g., `<= 256 MB`), and order outer compute loops by `(head_kv_id, group_id, mb)` so each core keeps one KV head hot in L2
 - Use `PackedWeightCache::get_or_pack(weight, pack_fn)`.
 - Uses `std::shared_mutex` (shared lock on cache hit), `c10::weak_intrusive_ptr<c10::StorageImpl>` (prevents ABA false hits after free+realloc), and PyTorch's `version_counter` (auto-invalidates on in-place weight updates).
 
@@ -275,7 +282,9 @@ When small weights arrive in standard row-major layout and need VNNI prepacking 
 ### 9.6 Cache & instruction-level hygiene
 - **Software prefetching**: in weight-unpack and `tinygemm` K-loops, prefetch `PREFETCH_SIZE_K = 64` steps ahead with `_mm_prefetch(ptr + (k + PREFETCH_SIZE_K) * stride, _MM_HINT_T0)`.
 - **L2 cache blocking**: use `loop_2d<T>` so B-panel reuse stays within 50% of L2.
-- **Compile-time triangular masking**: mask out upper-triangular work statically (`decay_mask`, `solve_tril`) to eliminate wasted FMAs.
+- **Compile-time / per-row triangular masking**: mask out upper-triangular work statically (`decay_mask`, `solve_tril`) or pass per-row `valid_n` into causal diagonal softmax (`flash_attn.cpp`, `#61366`) to skip `-inf` fills and masked `exp2` work.
+- **Decouple mixed-width scratch buffers** (`flash_attn.h`, `#61366`): keep FP32 `s_i` and BF16 `s_delta` in separate buffers instead of aliasing them in-place to avoid 32-bit-load / 16-bit-store forwarding stalls.
+- **Pack large-stride A tiles reused across inner loops** (`flash_attn.cpp`, `#61366`): when `q_strideM` is a large power-of-two / 4 KB multiple (e.g., `32 heads * 128 * 2B = 8 KB`) and a Q block is reused across multiple KV blocks, copy it once into a 64B-aligned per-thread `q_buf` to avoid L1D set conflicts and dTLB misses (`+5%–6%`).
 
 ---
 
