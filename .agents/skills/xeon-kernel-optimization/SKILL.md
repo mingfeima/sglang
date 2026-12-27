@@ -43,9 +43,11 @@ at::parallel_for(0, B * H * T, 0, [&](int64_t begin, int64_t end) {
 ```
 
 ### 2.2 2D tiled GEMM / MoE — `parallel_2d` + `loop_2d<T>`
-- Use `parallel_2d(MB, NB, m_scale, n_scale, [&](int mb0, int mb1, int nb0, int nb1) { ... })` from `common.h`.
+- Always prefer `common.h` parallel wrappers (`parallel_for`, `parallel_2d`) over raw `#pragma omp parallel`.
+- Use `parallel_2d(MB, NB, /* m_scale */ ..., /* n_scale */ ..., [&](int64_t mb0, int64_t mb1, int64_t nb0, int64_t nb1) { ... })` from `common.h`.
   - Uses the **full** OpenMP team (never resizes the team via `num_threads()`).
   - Models per-M / per-N overhead (`m_scale`, `n_scale`, e.g., runtime B-panel unpacking) and automatically falls back to a flat 1D split (at most 3 contiguous rectangles per thread) when 2D rounding inflates max per-thread tiles by >10% and `n_scale <= m_scale`.
+  - **Weighting pitfall (`gemm_int4.cpp`, `#62121`)**: setting `m_scale = 0, n_scale = 1` forces degenerate `1 x NTH` splits whenever `NB` is divisible by `NTH` (e.g., `5120x8704`, `6144x2048` on 40 threads), causing `NTH`-way A-matrix read amplification; conversely `n_scale = 0` over-splits M on large `N` and multiplies weight-unpack cost. Pair non-zero `m_scale` with `n_scale` (e.g., `/* m_scale */ 1, /* n_scale */ 2` for INT4, `1, 4` for FP8).
 - Inside `parallel_2d`, iterate `[mb0, mb1) x [nb0, nb1)` with `loop_2d<T>(mb0, mb1, nb0, nb1, chunk_size, [&](int64_t mb, int64_t nb, int64_t nb_offset) { ... })` so `NB` is blocked into L2-resident chunks (`get_cache_blocks<T>`, targeting 50% of 2 MB L2, capped at `MAX_CACHE_BLOCK_SIZE = 32`).
 
 ### 2.3 Small-batch / decode regimes
@@ -242,6 +244,7 @@ at::Tensor gemma4_rmsnorm_cpu(at::Tensor& input, at::Tensor& weight, double eps,
 - **Strides**: `<tensor_prefix>_stride<DimLetter>` — e.g., `q_strideB`, `q_strideS`, `q_strideH`, `q_strideD`, `k_strideS`, `i_strideB`, `i_strideT`, `g_strideT`, `g_strideH`, `v_strideT`, `v_strideH`, `q_out_strideB`.
 - **2D leading dimensions**: `lda`, `ldb`, `ldc`, `ld_src`, `ld_dst`.
 - **Tile sizes & counts**: `BLOCK_M`, `BLOCK_N`, `BLOCK_K` (tile sizes); `MB`, `NB`, `KB` (block counts); `mb`, `nb`, `kb` (block indices); `mb_start`, `mb_size`, `nb_start`, `nb_size`.
+- **GEMM kernel naming**: name register-tiled AVX-512 microkernels `tinygemm_kernel_nn` / `tinygemm_kernel_nn_2n` (avoid redundant `small_m` suffixes — `tinygemm_` already implies small `M`) and top-level dispatch helpers `<dtype>_scaled_mm_kernel_impl` (matching `gemm_fp4.cpp`, `gemm_fp8.cpp`, `gemm_int4.cpp`).
 - **Multi-arg microkernel / BRGEMM calls**: annotate arguments inline (`/* M */ m_size, /* N */ n_size, /* K */ K, /* lda */ lda, ...`).
 
 ---
@@ -274,9 +277,14 @@ When an FP32 weight must run on AMX-BF16 with FP32-like accuracy:
 - **Fuse across residual boundaries while L2-hot** (`#60044`): compute `cur_residual[tb:tb+m_blk]` in `mhc_fused_post_pre_cpu` and feed it immediately into the next BRGEMM while still in L2.
 - **Update FP32 state in-place with AMX-BF16**: `C(FP32) += A(BF16) @ B(BF16)` via `brgemm(..., /* add_C */ true, ...)`.
 
-### 9.5 Quantized GEMM / MoE (`#57155`)
+### 9.5 Quantized GEMM / MoE (`#57155`, `#62121`)
 - **Target AMX-INT8 (2x peak throughput over AMX-BF16)**: use `K_BLOCK = 512` (multiple of AMX-INT8 `TILE_K = 64` and weight group size `32`) grouped asymmetric `uint8` activation quantization with block-level `sum_q` compensation (`MXFP4_W4A8_INT8`, `INT4_W4A8`).
 - **Fold fine-grained group scales (`g <= 64`)**: fold per-group INT4 scales into `K_BLOCK = 512` via `int16` fixed-point multipliers (`VPMULHRSW`) to avoid per-group BRGEMM epilogues and cut compensation bandwidth 16x.
+- **Fuse final `kb` epilogue & hoist tile-invariant loads** (`gemm_int4.cpp`, `#62121`): unify `accum` + `finalize` via compile-time `<first_kb, last_kb, has_bias>` flags so `Bcomp`/`Bs`/`bias` load once per tile and the last `kb` writes directly to `C` without a `Ctmp` round-trip.
+- **Dual-panel 2N tinygemm for decode (`tinygemm_kernel_nn_2n`, `#62121`)**: for `M <= 4`, pairing two adjacent 32-col panels (`64` cols) halves `A` broadcasts (`vpbroadcastd`), doubles DRAM MLP, and pairs with next-group metadata prefetch + cross-panel B prefetch (`+6%–10%` on decode `bs=3..4`).
+- **Streamlined activation quantization (`vec.h`, `#62121`)**: use `_mm512_cvt_roundps_epi32(..., _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC)` directly instead of `_mm512_roundscale_ps` + `_mm512_cvtps_epi32`, and direct 256-bit loads / 128-bit stores to eliminate `vextracti32x8` / `vinserti128`.
+- **AVX-512 Port 0 vs Port 5 balance in INT4 unpack (`#62121`)**: keep `vpunpcklbw/hbw` + `vpacksswb` (Port 5) paired with `vpmulhrsw` + `vpdpbusd` (Port 0); replacing Port 5 shuffles with `vpsllw` + `vpternlogd` overloads Port 0 and regresses decode by `10%–17%`.
+- **Avoid `kb`-outer / `mb`-inner loops on large-K BRGEMM (`#62121`)**: iterating `mb` inside `kb` strides `BLOCK_M * K` (e.g., 278 KB = 68 pages at `K=8704`) per step, thrashing the 64-entry L1 DTLB and breaking hardware prefetch (`~2.8x` regression); keep `mb` outer (`loop_2d`) so each BRGEMM scans `A` sequentially along `K`.
 - **Preserve strict batch invariance (`max_diff == 0`)**: compute quantization scales/zero-points strictly per-row/per-block, never across rows.
 
 ### 9.6 Cache & instruction-level hygiene
