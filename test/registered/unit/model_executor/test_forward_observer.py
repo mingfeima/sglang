@@ -12,7 +12,7 @@ from sglang.srt.managers.auxiliary_output import CompositeHostAuxiliaryOutput
 from sglang.srt.managers.utils import GenerationBatchResult
 from sglang.test.ci.ci_register import register_cpu_ci
 
-register_cpu_ci(est_time=4, suite="base-a-test-cpu")
+register_cpu_ci(est_time=5, suite="base-a-test-cpu")
 
 
 @dataclass
