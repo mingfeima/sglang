@@ -51,8 +51,8 @@ at::parallel_for(0, B * H * T, 0, [&](int64_t begin, int64_t end) {
 - Inside `parallel_2d`, iterate `[mb0, mb1) x [nb0, nb1)` with `loop_2d<T>(mb0, mb1, nb0, nb1, chunk_size, [&](int64_t mb, int64_t nb, int64_t nb_offset) { ... })` so `NB` is blocked into L2-resident chunks (`get_cache_blocks<T>`, targeting 50% of 2 MB L2, capped at `MAX_CACHE_BLOCK_SIZE = 32`).
 
 ### 2.3 Small-batch / decode regimes
-- **Skip OpenMP on tiny tensors via `parallel_for(n, f, threshold)` (`common.h`)**: pass `threshold = div_up(kWorkThreshold, work_per_iter)` (e.g., `kActQuantParallelThreshold = 65536`, `kTopkParallelThreshold = 4096`) so `parallel_for` executes single-threaded when `n < threshold` (or `n <= 1`) and uses the **full** OpenMP team without throttling when `n >= threshold`.
-  - **Pitfall with `at::parallel_for(0, n, grain_size, f)`**: passing `grain_size > 0` to `at::parallel_for` skips OpenMP when `n <= grain_size`, but when `n > grain_size` PyTorch's `ParallelOpenMP.h` still forks all `omp_get_num_threads()` threads and clamps active workers to `min(nth, divup(n, grain_size))`, leaving idle threads at the barrier and regressing medium batches. Prefer `common.h`'s `parallel_for(n, f, threshold)`.
+- **Skip OpenMP on tiny tensors via `parallel_for(n, threshold, f)` (`common.h`)**: pass `threshold = div_up(kWorkThreshold, work_per_iter)` (e.g., `kActQuantParallelThreshold = 65536`, `kTopkParallelThreshold = 4096`, `kDequantParallelThreshold = 81920`, dividing by logical work width such as `num_experts` or `out_dim` — not a stride) so `parallel_for` executes single-threaded when `n < threshold` (or `n <= 1`) and uses the **full** OpenMP team without throttling when `n >= threshold`. Use the 2-arg overload `parallel_for(n, f)` for the default `threshold = 2`, and always pass the lambda inline as the last argument (never extract a throwaway `auto fn = ...`).
+  - **Pitfall with `at::parallel_for(0, n, grain_size, f)`**: passing `grain_size > 0` to `at::parallel_for` skips OpenMP when `n <= grain_size`, but when `n > grain_size` PyTorch's `ParallelOpenMP.h` still forks all `omp_get_num_threads()` threads and clamps active workers to `min(nth, divup(n, grain_size))`, leaving idle threads at the barrier and regressing medium batches. Prefer `common.h`'s `parallel_for(n, threshold, f)`.
 - **Split inner dimensions when outer dims under-saturate cores**:
   - When `num_tokens` is small and `K`/`D` is large (e.g., `mhc_pre_cpu` decode with `S <= 16`, `D = 16K–24K`), use **Split-K / Split-H** across threads, then reduce partials per token.
   - When `[num_seqs * Hv]` is smaller than `num_threads` (e.g., `chunk_kda_cpu` / GDN inter-chunk), split along `Dv` (`BV ∈ {32, 64, 128}`) to expose `num_seqs * Hv * NV` parallel tasks.
@@ -105,7 +105,7 @@ for (; d < dim; ++d) {
 - Use `__m512`, `__m512bh`, `__m512i`, and `__mmask16`/`__mmask32` directly for:
   - Register-tiled `tinygemm_kernel` (`ROWS x COLS` accumulators held in ZMM registers, `BLOCK_N = 32` -> `COLS = 2`).
   - In-register VNNI transposes (`transpose_16x16_32bit`, `transpose_2x32_16bit`).
-  - Low-bit weight dequantization (`CVT_FP8_TO_BF16*`, `CVT_MXFP4_TO_BF16`, `VPMULHRSW` fixed-point scale folding).
+  - Low-bit weight/KV dequantization (`CVT_FP8_TO_BF16*`, `CVT_MXFP4_TO_BF16`, `VPMULHRSW` fixed-point scale folding). Check `vec_pack.h` first before writing new dequant helpers — e.g., `mm512_load_vec` already provides bit-exact 32-elem FP8 E4M3 -> scaled BF16 loading via `CVT_FP8_TO_BF16_EXACT`.
 - **Avoid `vdivps` on hot paths**: use `_mm512_rcp14_ps` (via `_mm512_rcp14_sigmoid_ps`, `_mm512_rcp14_silu_ps`, `fast_sigmoid`, `fast_silu`) and fast exp (`_mm512_exp_u20_ps`, `_mm512_fexp_u20_ps`).
 - **Fast `exp2` via `vscalefps` + underflow-assist pitfall** (`flash_attn.h`, `#61366`): in softmax (`x <= 0`), hoist `log2(e)` into `sm_scale * kLog2e` and evaluate $2^x$ with `_mm512_roundscale_ps` + degree-3 minimax Horner + `_mm512_maskz_scalef_ps` (4-way unrolled). Always clamp `x >= -126.f` and zero lanes `< -126.f` with `maskz` so `vscalefps` stays strictly normal — clamping at `-150.f` feeds subnormal/underflow exponents into `vscalefps` and triggers microcode assists (`5%–10%` slowdown on sparse/masked rows).
 
@@ -141,6 +141,7 @@ Use `common.h` dispatch macros **at the entry or outer level** so inner kernels 
 - `AT_DISPATCH_REDUCED_FLOATING_TYPES_AND(scalar_t, type, name, ...)`
 - `CPU_DISPATCH_FLOATING_TYPES_EXT(type1, type2, ...)` / `CPU_DISPATCH_REDUCED_FLOATING_TYPES_EXT(type1, type2, ...)`
 - **Prefer `LAUNCH_*_KERNEL(...)` macros and direct nesting over generic lambdas**: avoid `auto launch = [&]<int BLOCK_M, int BLOCK_N>()` or extra `auto dispatch_foo = [&]<typename scalar_t>()` wrappers. Define a scoped `LAUNCH_*_KERNEL(...)` macro (with `#undef` right after the dispatch branches, as in `extend.cpp` / `flash_attn.cpp`) and inline `AT_DISPATCH_BOOL*` directly inside `AT_DISPATCH_REDUCED_FLOATING_TYPES` / `AT_DISPATCH_*`.
+- **Avoid template parameter bloat; pass small indexing lambdas when appropriate**: do not multiply boolean template parameters (`IsPaged`, `IsPow2PageSize`, `HasRope`, `IsGroup128`, ...) for memory-bandwidth-bound kernels where runtime branches are free or a caller-supplied `OffsetFn&&` lambda (e.g., flat vs pow2-paged vs general-paged row offset) achieves zero-overhead specialization cleanly.
 
 ---
 
@@ -190,6 +191,7 @@ Validate inputs systematically at every `*_cpu` entry point before allocating ou
    - `CHECK_INPUT_SHAPE_DTYPE<false>(weight, {expected_dim}, expected_dtype)` (use `<true>` for last-dim-contiguous-only).
 4. **Invariants & alignment**: `CHECK_EQ`, `CHECK_GT`, `CHECK_GE`, and `TORCH_CHECK(head_size % 32 == 0, ...)` for SIMD/VNNI multiples.
 5. **Optional tensors**: validate only when `.has_value()`, then extract raw pointer via `conditional_data_ptr<T>(opt)`.
+7. **No redundant `RECORD_FUNCTION`**: PyTorch's `TORCH_LIBRARY_IMPL` registration in `torch_extension_cpu.cpp` already records ops for profiling automatically; omit manual `RECORD_FUNCTION(...)` calls in `*_cpu` entry points.
 6. **Empty-input early return**: if `num_tokens == 0` / `M == 0`, return the properly shaped empty output tensor immediately before launching OpenMP or touching `cpu::Workspace`.
 
 ---
@@ -306,6 +308,6 @@ Before submitting a Xeon CPU kernel change:
 - [ ] Entry checks cover device, contiguity, rank, shape, dtype, alignment, optional tensors, and `num_tokens == 0` early return.
 - [ ] `cpu::Workspace` used for runtime/large scratch (M-invariant reserved first, M-dependent second, no main-thread `memset`); small fixed tiles (`<= 16–32 KB`) use `alignas(64)` stack buffers.
 - [ ] Every parallel region calling `cpublas::brgemm` calls `cpublas::brgemm_release()` before exiting.
-- [ ] `#if defined(CPU_CAPABILITY_AVX512)` has a clean `#else` `TORCH_CHECK(false, ...)` stub.
+- [ ] `#if defined(CPU_CAPABILITY_AVX512)` has a clean `#else` `TORCH_CHECK(false, ...)` stub. or `python/sglang/kernels/ops/...`). For `sglang/kernels/ops/` dispatch, gate with module-level `_is_cpu = is_cpu() and cpu_has_amx_support()` and `if _is_cpu: import sgl_kernel` (matching CUDA/XPU platform gates rather than per-call `tensor.is_cpu` checks
 - [ ] Registered in `torch_extension_cpu.cpp`, `CMakeLists.txt` (if new `.cpp`), and Python wrapper (`python/sglang/kernels/aot/python/sgl_kernel/`).
 - [ ] Unit tests in `test/registered/cpu/` cover all dispatch regimes (tiny/small/medium/large `M`, non-aligned tails, empty input, strided inputs if supported) plus benchmark numbers for perf PRs.
