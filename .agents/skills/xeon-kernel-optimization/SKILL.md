@@ -228,20 +228,22 @@ at::Tensor my_op_cpu(const at::Tensor&, ...) {
 
 ## 8. Commenting & Naming Conventions
 
-### 8.1 Top-of-file `[NB]` / `[NOTE]` block
-Place a concise architecture summary **below `#include` headers and above `namespace {`** (never above `#include`) documenting:
+### 8.1 Top-of-file `/* NOTE: ... */` block
+Place a concise architecture summary **below `#include` headers and above `namespace {`** (never above `#include`) using a `/* ... */` block comment starting with `NOTE:` (do **not** use `// [NB]:`, as `.claude/rules/comment-style.md` only permits `NOTE:` and `TODO(<handle>):` tags), documenting:
 - Specializations, dispatch regimes and thresholds, and why each path exists.
 - Memory layouts (especially VNNI-2 / VNNI-4 packing transformations).
 - Key fusion and buffer-reuse decisions.
 
 ```cpp
-// [NB]: CPU mHC (Manifold-Constrained Hyper-Connections) Kernels
-//
-//  * Specialized for N = hc_mult = 4 (M_out = 24 <= BLOCK_N = 32, NB = 1).
-//  * Dispatch across 3 regimes by num_tokens:
-//    - Path A (num_tokens >= 128, BF16): BF16x2 compensated AMX-BF16 BRGEMM.
-//    - Path B (16 < num_tokens < 128, or FP32): AVX-512 4x4 register-tiled GEMM.
-//    - Path C (num_tokens <= 16, decode): Split-K across threads.
+/*
+ * NOTE: CPU mHC (Manifold-Constrained Hyper-Connections) Kernels
+ *
+ *  * Specialized for N = hc_mult = 4 (M_out = 24 <= BLOCK_N = 32, NB = 1).
+ *  * Dispatch across 3 regimes by num_tokens:
+ *    - Path A (num_tokens >= 128, BF16): BF16x2 compensated AMX-BF16 BRGEMM.
+ *    - Path B (16 < num_tokens < 128, or FP32): AVX-512 4x4 register-tiled GEMM.
+ *    - Path C (num_tokens <= 16, decode): Split-K across threads.
+ */
 ```
 
 ### 8.2 Entry function tensor shapes & PyTorch semantics
@@ -322,7 +324,7 @@ When an FP32 weight must run on AMX-BF16 with FP32-like accuracy:
 ## 10. Pre-PR Checklist
 
 Before submitting a Xeon CPU kernel change:
-- [ ] Top-of-file `[NB]` block + tensor shape / PyTorch semantics comments above every `*_cpu` entry point.
+- [ ] Top-of-file `/* NOTE: ... */` block + tensor shape / PyTorch semantics comments above every `*_cpu` entry point.
 - [ ] Stride variables follow `<prefix>_stride<Dim>` naming; tile sizes/counts use `BLOCK_M`/`BLOCK_N`/`MB`/`NB`.
 - [ ] Entry checks cover device, contiguity, rank, shape, dtype, alignment, optional tensors, and `num_tokens == 0` early return.
 - [ ] `cpu::Workspace` used for runtime/large scratch (M-invariant reserved first, M-dependent second, no main-thread `memset`); small fixed tiles (`<= 16–32 KB`) use `alignas(64)` stack buffers.
