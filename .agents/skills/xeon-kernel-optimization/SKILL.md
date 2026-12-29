@@ -115,6 +115,7 @@ for (; d < dim; ++d) {
 
 ### 4.1 `Unroll<N>` vs `#pragma GCC unroll`
 - Use **`Unroll<N>{}([&](auto i) { ... })`** (defined in `common.h` with `ALWAYS_INLINE` and `std::integral_constant<int, i>`) whenever the loop index **must** be a compile-time constant:
+  - Name the compile-time unroll trip counts `ROWS` / `COLS` (e.g., `constexpr int COLS = BV / 16;`, `__m512 kv[COLS]; Unroll<COLS>{}(...)`) rather than ad-hoc names like `NVEC`.
   - Indexing register arrays (`__m512 vc[ROWS * COLS]`, `__m512bh vb[COLS]`) — a runtime index forces the compiler to spill the array to the stack.
   - Microkernel `ROWS x COLS` load/compute/store stages.
   - Fixed-size VNNI transposes (`Unroll<KB * NB>`), `4x4` Sinkhorn/mix loops (`Unroll<4>`), and `BC=16` sub-chunk loops.
@@ -140,6 +141,7 @@ Use `common.h` dispatch macros **at the entry or outer level** so inner kernels 
 - `CPU_DISPATCH_PACKED_TYPES(dtype, ...)` (`bf16`, `fp16`, `int8`, `fp8_e4m3fn`, `uint8`)
 - `AT_DISPATCH_REDUCED_FLOATING_TYPES_AND(scalar_t, type, name, ...)`
 - `CPU_DISPATCH_FLOATING_TYPES_EXT(type1, type2, ...)` / `CPU_DISPATCH_REDUCED_FLOATING_TYPES_EXT(type1, type2, ...)`
+- **Uniform dispatch & `scalar_t` / `param_t` convention**: keep dispatch style uniform within a file using `common.h` macros (`scalar_t` for primary inputs/activations, `param_t` for weights/biases/secondary params like `A_log` or `g`). For BF16-only kernels using `CPU_DISPATCH_REDUCED_FLOATING_TYPES_EXT`, guard with `if constexpr (std::is_same_v<scalar_t, at::BFloat16>) { ... } else { TORCH_CHECK(false, ...); }` rather than mixing custom per-file dispatch macros or `if (dtype == ...)` branches.
 - **Prefer `LAUNCH_*_KERNEL(...)` macros and direct nesting over generic lambdas**: avoid `auto launch = [&]<int BLOCK_M, int BLOCK_N>()` or extra `auto dispatch_foo = [&]<typename scalar_t>()` wrappers. Define a scoped `LAUNCH_*_KERNEL(...)` macro (with `#undef` right after the dispatch branches, as in `extend.cpp` / `flash_attn.cpp`) and inline `AT_DISPATCH_BOOL*` directly inside `AT_DISPATCH_REDUCED_FLOATING_TYPES` / `AT_DISPATCH_*`.
 - **Avoid template parameter bloat; pass small indexing lambdas when appropriate**: do not multiply boolean template parameters (`IsPaged`, `IsPow2PageSize`, `HasRope`, `IsGroup128`, ...) for memory-bandwidth-bound kernels where runtime branches are free or a caller-supplied `OffsetFn&&` lambda (e.g., flat vs pow2-paged vs general-paged row offset) achieves zero-overhead specialization cleanly.
 
@@ -183,16 +185,23 @@ uint8_t* Aq = ws.ptr<uint8_t>(off_Aq);
 
 Validate inputs systematically at every `*_cpu` entry point before allocating outputs or entering parallel regions:
 
-1. **Device & contiguity**:
-   - `CHECK_INPUT(x)` (`CHECK_CPU` + `CHECK_CONTIGUOUS`), or
-   - `CHECK_LAST_DIM_CONTIGUOUS_INPUT(x)` when outer dims may be strided (e.g., views/slices in norm, RoPE, linear attention).
+1. **Device & contiguity — never call `.contiguous()` or `.to(dtype)` in entry points**:
+   - SGLang is an LLM serving engine, not generic PyTorch: caller layouts and dtypes are fixed. Calling `.contiguous()` or `.to(at::kFloat)` in `*_cpu` silently allocates and `memcpy`s on hot decode/prefill paths.
+   - Use `CHECK_INPUT(x)` (`CHECK_CPU` + `CHECK_CONTIGUOUS`) for contiguous inputs/weights, or
+   - Use `CHECK_LAST_DIM_CONTIGUOUS_INPUT(x)` and index by stride inside the kernel when outer dims may be strided (e.g., views/slices from fused projections like `mixed_ba.split` / `fused_states.split`, norm, RoPE, linear attention).
 2. **Rank**: `CHECK_DIM(d, x)` or `CHECK_INPUT_ND<2, 3>(x)`.
 3. **Shape + dtype + contiguity in one call**:
    - `CHECK_INPUT_SHAPE_DTYPE<false>(weight, {expected_dim}, expected_dtype)` (use `<true>` for last-dim-contiguous-only).
 4. **Invariants & alignment**: `CHECK_EQ`, `CHECK_GT`, `CHECK_GE`, and `TORCH_CHECK(head_size % 32 == 0, ...)` for SIMD/VNNI multiples.
 5. **Optional tensors**: validate only when `.has_value()`, then extract raw pointer via `conditional_data_ptr<T>(opt)`.
-7. **No redundant `RECORD_FUNCTION`**: PyTorch's `TORCH_LIBRARY_IMPL` registration in `torch_extension_cpu.cpp` already records ops for profiling automatically; omit manual `RECORD_FUNCTION(...)` calls in `*_cpu` entry points.
 6. **Empty-input early return**: if `num_tokens == 0` / `M == 0`, return the properly shaped empty output tensor immediately before launching OpenMP or touching `cpu::Workspace`.
+7. **No redundant `RECORD_FUNCTION`**: PyTorch's `TORCH_LIBRARY_IMPL` registration in `torch_extension_cpu.cpp` already records ops for profiling automatically; omit manual `RECORD_FUNCTION(...)` calls in `*_cpu` entry points.
+
+### 6.1 LLM Serving != PyTorch (design defaults)
+- **Specialize to real consumer contracts**: hardcode single-value model constants (e.g., `D == Dv == 128`, `CHUNK_SIZE == 64`, `BF16` activations, fixed `dt_bias` dtype per op) and enforce them via `TORCH_CHECK` at entry; avoid generic Cartesian dtype/dim templates that no served model calls.
+- **Zero hidden copies or heap churn**: no `.contiguous()`/`.to()` in entry points; keep small per-thread scratch on the stack and large scratch in `cpu::Workspace`.
+- **Small-batch / high-TP parallelism**: on Xeon decode or TP4/TP8 prefill, `B * H < num_threads` is common; split across `Dv`/`K`/`N` or fuse stages rather than assuming training-scale `B * H`.
+- **Inference-only aliasing & varlen**: embrace in-place pool/state updates (`state`, `out`, KV/SSM cache), packed varlen `[1, total_tokens, ...]` + `cu_seqlens` + `-1` padding sentinels, and fast SIMD approximations (`_mm512_fexp_u20_ps`, `_mm512_rcp14_nr_ps`) with lightweight numerical guards.
 
 ---
 
